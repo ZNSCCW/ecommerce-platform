@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS `t_order` (
   `user_id` bigint NOT NULL COMMENT '用户ID',
   `total_amount` decimal(10,2) NOT NULL COMMENT '订单总金额',
   `pay_amount` decimal(10,2) NOT NULL COMMENT '实付金额',
-  `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0-待支付 1-已支付 2-已发货 3-已完成 4-已取消',
+  `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0-待支付 1-已支付 2-已发货 3-已完成 4-已取消 5-已退款',
   `pay_time` datetime DEFAULT NULL COMMENT '支付时间',
   `cancel_time` datetime DEFAULT NULL COMMENT '取消时间',
   `cancel_reason` varchar(255) DEFAULT NULL COMMENT '取消原因',
@@ -273,7 +273,12 @@ CREATE TABLE IF NOT EXISTS `t_seckill_order` (
   `sku_id` bigint NOT NULL COMMENT 'SKU ID',
   `seckill_price` decimal(10,2) NOT NULL COMMENT '秒杀价格',
   `quantity` int NOT NULL DEFAULT '1' COMMENT '数量',
-  `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0-待支付 1-已支付 2-已取消',
+  `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0-待支付 1-已支付 2-已取消 3-已退款',
+  `stock_deducted` tinyint NOT NULL DEFAULT '0' COMMENT '真实SKU库存是否已扣：0-未扣 1-已扣',
+  `pay_time` datetime DEFAULT NULL COMMENT '支付时间',
+  `cancel_time` datetime DEFAULT NULL COMMENT '取消时间',
+  `cancel_reason` varchar(255) DEFAULT NULL COMMENT '取消原因',
+  `expire_time` datetime NOT NULL COMMENT '支付超时时间（建单后30分钟）',
   `deleted` tinyint NOT NULL DEFAULT '0',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -283,7 +288,8 @@ CREATE TABLE IF NOT EXISTS `t_seckill_order` (
   UNIQUE KEY `uk_user_activity` (`user_id`, `activity_id`),
   KEY `idx_user_id` (`user_id`),
   KEY `idx_activity_id` (`activity_id`),
-  KEY `idx_sku_id` (`sku_id`)
+  KEY `idx_sku_id` (`sku_id`),
+  KEY `idx_status_expire` (`status`, `expire_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀订单表';
 
 -- 秒杀本地消息表（Transactional Outbox）
@@ -295,12 +301,15 @@ CREATE TABLE IF NOT EXISTS `t_seckill_outbox` (
   `sku_id` bigint NOT NULL,
   `user_id` bigint NOT NULL,
   `payload` varchar(255) NOT NULL COMMENT 'MQ 消息体: activityId:skuId:userId:price',
-  `status` tinyint NOT NULL DEFAULT '0' COMMENT '0=待投递 1=已投递 2=失败已补偿',
+  `status` tinyint NOT NULL DEFAULT '0' COMMENT '0=待投递 1=已投递 2=失败已补偿 3=投递中',
   `retry_count` int NOT NULL DEFAULT '0',
+  `claimed_by` varchar(64) DEFAULT NULL COMMENT '投递实例ID（租约抢占）',
+  `lease_until` datetime DEFAULT NULL COMMENT '租约到期时间，过期后可被其他实例重新抢占',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  KEY `idx_status_id` (`status`,`id`)
+  KEY `idx_status_id` (`status`,`id`),
+  KEY `idx_status_lease` (`status`,`lease_until`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀本地消息表';
 
 
@@ -316,6 +325,7 @@ CREATE TABLE IF NOT EXISTS `t_pay_record` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `pay_no` varchar(32) NOT NULL COMMENT '支付流水号',
   `order_no` varchar(32) NOT NULL COMMENT '订单号',
+  `order_source` tinyint NOT NULL DEFAULT '0' COMMENT '订单来源：0-普通订单 1-秒杀订单',
   `user_id` bigint NOT NULL COMMENT '用户ID',
   `pay_amount` decimal(10,2) NOT NULL COMMENT '支付金额',
   `pay_channel` tinyint NOT NULL COMMENT '支付渠道：1-支付宝 2-微信',
