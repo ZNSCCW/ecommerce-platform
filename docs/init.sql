@@ -188,11 +188,13 @@ CREATE TABLE IF NOT EXISTS `t_order` (
   `cancel_reason` varchar(255) DEFAULT NULL COMMENT '取消原因',
   `expire_time` datetime NOT NULL COMMENT '支付超时时间（下单后30分钟）',
   `remark` varchar(255) DEFAULT NULL COMMENT '订单备注',
+  `request_id` varchar(64) DEFAULT NULL COMMENT '下单幂等键（客户端 Idempotency-Key）',
   `deleted` tinyint NOT NULL DEFAULT '0',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_order_no` (`order_no`),
+  UNIQUE KEY `uk_user_request` (`user_id`,`request_id`),
   KEY `idx_user_id` (`user_id`),
   KEY `idx_status` (`status`),
   KEY `idx_created_at` (`created_at`)
@@ -326,7 +328,7 @@ CREATE TABLE IF NOT EXISTS `t_pay_record` (
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_pay_no` (`pay_no`),
+  UNIQUE KEY `uk_trade_no` (`trade_no`),
   KEY `idx_order_no` (`order_no`),
-  KEY `idx_trade_no` (`trade_no`),
   KEY `idx_user_id` (`user_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='支付流水表';
