@@ -9,6 +9,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.ecommerce.common.BusinessException;
 import com.ecommerce.common.Result;
 import com.ecommerce.common.ResultCode;
+import com.ecommerce.order.domain.OrderStateMachine;
 import com.ecommerce.order.dto.*;
 import com.ecommerce.order.entity.Order;
 import com.ecommerce.order.entity.OrderItem;
@@ -18,125 +19,172 @@ import com.ecommerce.order.mapper.OrderMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.*;
-import java.util.stream.Collectors;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
+/**
+ * 订单服务核心逻辑。
+ *
+ * <p>事务边界：远程调用（Feign 扣库存/取价格、MQ 发消息）在事务外，
+ * 本地多表写操作全部委托给 {@link OrderTxService}（跨 Bean 调用才会走代理）。
+ *
+ * <p>一致性：
+ * <ul>
+ *   <li>库存扣到一半失败 → 回滚已扣部分；</li>
+ *   <li>本地建单失败 → 回滚库存；</li>
+ *   <li>延迟取消消息发送失败 → 立即取消订单并回滚库存，避免"永远不超时"的挂单；</li>
+ *   <li>带 Idempotency-Key 重复提交 → 返回首次创建的订单，不重复扣库存。</li>
+ * </ul>
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrderService {
 
+    private static final Snowflake SNOWFLAKE = IdUtil.getSnowflake(1, 1);
+
+    /** RocketMQ 延迟等级 16 = 30 分钟 */
+    private static final int DELAY_LEVEL_30MIN = 16;
+    private static final long DELAY_SEND_TIMEOUT_MS = 3_000L;
+    private static final long ORDER_EXPIRE_MINUTES = 30L;
+
     private final OrderMapper orderMapper;
     private final OrderItemMapper orderItemMapper;
     private final ProductFeignClient productFeignClient;
     private final RocketMQTemplate rocketMQTemplate;
-
-    /** 订单状态机：Map<当前状态, Map<目标状态, 操作描述>> */
-    private static final Map<Integer, Map<Integer, String>> STATE_MACHINE = new HashMap<>();
-
-    static {
-        // 0-待支付 → 1-已支付 / 4-已取消
-        STATE_MACHINE.put(0, new HashMap<>() {{
-            put(1, "支付");
-            put(4, "取消");
-        }});
-        // 1-已支付 → 2-已发货
-        STATE_MACHINE.put(1, new HashMap<>() {{
-            put(2, "发货");
-        }});
-        // 2-已发货 → 3-已完成
-        STATE_MACHINE.put(2, new HashMap<>() {{
-            put(3, "完成");
-        }});
-    }
-
-    /** 订单状态描述 */
-    private static final Map<Integer, String> STATUS_DESC = Map.of(
-            0, "待支付", 1, "已支付", 2, "已发货", 3, "已完成", 4, "已取消"
-    );
+    private final OrderTxService orderTxService;
 
     // ==================== 下单 ====================
 
-    /**
-     * RocketMQ 延迟等级对应时间：
-     * 1s 5s 10s 30s 1m 2m 3m 4m 5m 6m 7m 8m 9m 10m 20m 30m 1h 2h
-     * 等级 16 = 30 分钟
-     */
-    private static final int DELAY_LEVEL_30MIN = 16;
+    public OrderVO createOrder(Long userId, CreateOrderRequest request, String idempotencyKey) {
+        String key = normalizeIdempotencyKey(idempotencyKey);
 
-    public OrderVO createOrder(Long userId, CreateOrderRequest request) {
-        // Step 1: 扣减库存（事务外，Feign 远程调用）
-        for (CreateOrderRequest.OrderItemRequest item : request.getItems()) {
-            Result<Boolean> result = productFeignClient.deductStock(item.getSkuId(), item.getQuantity());
-            if (result == null || !Boolean.TRUE.equals(result.getData())) {
-                rollbackStock(request.getItems(), item.getSkuId());
-                throw new BusinessException(ResultCode.STOCK_NOT_ENOUGH);
-            }
+        // 1. 幂等：同一个 key 直接回放首次结果，避免双击产生两笔订单、两次扣库存
+        Order existing = findByIdempotencyKey(userId, key);
+        if (existing != null) {
+            log.info("幂等命中，返回已有订单: userId={}, key={}, orderNo={}", userId, key, existing.getOrderNo());
+            return buildOrderVO(existing);
         }
 
-        // Step 2: 本地事务 — 生成订单 + 明细
-        OrderVO orderVO = doCreateOrder(userId, request);
+        // 2. 取 SKU 真实价格/名称（远程调用放事务外）
+        Map<Long, SkuDTO> skuCache = new HashMap<>();
+        List<OrderItem> items = new ArrayList<>(request.getItems().size());
+        BigDecimal total = BigDecimal.ZERO;
+        for (CreateOrderRequest.OrderItemRequest req : request.getItems()) {
+            SkuDTO sku = fetchSku(req.getSkuId(), skuCache);
+            OrderItem item = buildOrderItem(sku, req.getQuantity());
+            items.add(item);
+            total = total.add(item.getSubtotal());
+        }
 
-        // Step 3: 发送延迟消息（事务外）
-        rocketMQTemplate.syncSend(
-                "order-cancel-topic",
-                MessageBuilder.withPayload(String.valueOf(orderVO.getId())).build(),
-                3000,
-                DELAY_LEVEL_30MIN
-        );
+        List<OrderItem> deducted = new ArrayList<>(items.size());
+        boolean persisted = false;
+        try {
+            // 3. 扣库存（逐个扣，失败回滚已扣部分）
+            for (OrderItem item : items) {
+                deductStock(item, deducted);
+            }
 
-        log.info("订单创建成功: orderNo={}, userId={}", orderVO.getOrderNo(), userId);
-        return orderVO;
+            // 4. 本地事务：订单主表 + 明细（失败时整体回滚）
+            Order order = buildOrder(userId, total, request.getRemark(), key);
+            orderTxService.create(order, items);
+            persisted = true;
+
+            // 5. 延迟取消消息必须在事务提交后发；发送失败立即取消并回补库存
+            try {
+                sendTimeoutMessage(order.getId());
+            } catch (Exception e) {
+                log.error("延迟取消消息发送失败，立即取消订单: orderNo={}", order.getOrderNo(), e);
+                cancelExpired(order.getId());
+                throw new BusinessException(ResultCode.FAILED.getCode(), "下单失败，请重试");
+            }
+
+            log.info("订单创建成功: orderNo={}, userId={}, amount={}", order.getOrderNo(), userId, total);
+            return buildOrderVO(order);
+        } catch (DuplicateKeyException dup) {
+            // 并发重复请求撞上 (user_id, request_id) 唯一索引：本次库存要还回去
+            restoreStock(deducted);
+            Order created = findByIdempotencyKey(userId, key);
+            if (created != null) {
+                return buildOrderVO(created);
+            }
+            throw new BusinessException(ResultCode.FAILED.getCode(), "重复下单");
+        } catch (BusinessException e) {
+            if (!persisted) {
+                restoreStock(deducted);
+            }
+            throw e;
+        } catch (Exception e) {
+            if (!persisted) {
+                restoreStock(deducted);
+            }
+            log.error("创建订单失败: userId={}", userId, e);
+            throw new BusinessException(ResultCode.FAILED.getCode(), "下单失败");
+        }
     }
 
-    @Transactional
-    public OrderVO doCreateOrder(Long userId, CreateOrderRequest request) {
-        // 生成订单（事务内只操作本地 DB）
-        Snowflake snowflake = IdUtil.getSnowflake(1, 1);
-        Order order = new Order();
-        order.setOrderNo(String.valueOf(snowflake.nextId()));
-        order.setUserId(userId);
-        order.setStatus(0);
-        order.setExpireTime(LocalDateTime.now().plusMinutes(30));
-
-        // 计算金额（价格/名称来自商品服务，杜绝写死）
-        Map<Long, SkuDTO> skuCache = new HashMap<>();
-        BigDecimal total = BigDecimal.ZERO;
-        for (CreateOrderRequest.OrderItemRequest item : request.getItems()) {
-            SkuDTO sku = fetchSku(item.getSkuId(), skuCache);
-            total = total.add(sku.getPrice().multiply(BigDecimal.valueOf(item.getQuantity())));
+    private Order findByIdempotencyKey(Long userId, String idempotencyKey) {
+        if (idempotencyKey == null) {
+            return null;
         }
+        return orderMapper.findByUserIdAndRequestId(userId, idempotencyKey);
+    }
+
+    /**
+     * 空串/纯空格必须归一成 null：唯一索引 (user_id, request_id) 对 NULL 不去重，
+     * 但如果存成 ""，所有不带 key 的请求会互相冲突，第二单直接 400。
+     */
+    private String normalizeIdempotencyKey(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String key = raw.trim();
+        if (key.length() > 64) {
+            throw new BusinessException(400, "Idempotency-Key 长度不能超过 64");
+        }
+        return key;
+    }
+
+    private void deductStock(OrderItem item, List<OrderItem> deducted) {
+        Result<Boolean> result = productFeignClient.deductStock(item.getSkuId(), item.getQuantity());
+        if (result == null || !Boolean.TRUE.equals(result.getData())) {
+            throw new BusinessException(ResultCode.STOCK_NOT_ENOUGH);
+        }
+        deducted.add(item);
+    }
+
+    private Order buildOrder(Long userId, BigDecimal total, String remark, String idempotencyKey) {
+        Order order = new Order();
+        order.setOrderNo(String.valueOf(SNOWFLAKE.nextId()));
+        order.setUserId(userId);
+        order.setStatus(OrderStateMachine.PENDING);
+        order.setExpireTime(LocalDateTime.now().plusMinutes(ORDER_EXPIRE_MINUTES));
         order.setTotalAmount(total);
         order.setPayAmount(total);
-        order.setRemark(request.getRemark());
-        orderMapper.insert(order);
-
-        // 3. 创建订单明细（order已插入，order.getId()可用）
-        for (CreateOrderRequest.OrderItemRequest item : request.getItems()) {
-            SkuDTO sku = fetchSku(item.getSkuId(), skuCache);
-
-            OrderItem orderItem = new OrderItem();
-            orderItem.setOrderId(order.getId());
-            orderItem.setSkuId(item.getSkuId());
-            orderItem.setSkuName(sku.getName());
-            orderItem.setSkuImage(sku.getImage());
-            orderItem.setPrice(sku.getPrice());
-            orderItem.setQuantity(item.getQuantity());
-            orderItem.setSubtotal(sku.getPrice().multiply(BigDecimal.valueOf(item.getQuantity())));
-            orderItemMapper.insert(orderItem);
-        }
-
-        // 延迟消息由 createOrder() 在事务外发送，避免重复+幽灵消息
-        return buildOrderVO(order);
+        order.setRemark(remark);
+        order.setRequestId(idempotencyKey);
+        return order;
     }
 
-    /** 获取 SKU 真实信息（带缓存避免重复远程调用），不存在则抛业务异常 */
+    private OrderItem buildOrderItem(SkuDTO sku, Integer quantity) {
+        OrderItem item = new OrderItem();
+        item.setSkuId(sku.getId());
+        item.setSkuName(sku.getName());
+        item.setSkuImage(sku.getImage());
+        item.setPrice(sku.getPrice());
+        item.setQuantity(quantity);
+        item.setSubtotal(sku.getPrice().multiply(BigDecimal.valueOf(quantity)));
+        return item;
+    }
+
     private SkuDTO fetchSku(Long skuId, Map<Long, SkuDTO> cache) {
         SkuDTO cached = cache.get(skuId);
         if (cached != null) {
@@ -150,73 +198,14 @@ public class OrderService {
         return r.getData();
     }
 
-    /**
-     * 库存回滚（部分扣减失败时回滚已成功的）
-     */
-    private void rollbackStock(List<CreateOrderRequest.OrderItemRequest> items, Long failedSkuId) {
-        for (CreateOrderRequest.OrderItemRequest item : items) {
-            if (item.getSkuId().equals(failedSkuId)) {
-                break; // 失败的 SKU 及其后面的都没扣成功
-            }
-            try {
-                productFeignClient.restoreStock(item.getSkuId(), item.getQuantity());
-            } catch (Exception e) {
-                log.error("库存回滚失败: skuId={}", item.getSkuId(), e);
-            }
-        }
+    private void sendTimeoutMessage(Long orderId) {
+        rocketMQTemplate.syncSend("order-cancel-topic",
+                MessageBuilder.withPayload(String.valueOf(orderId)).build(),
+                DELAY_SEND_TIMEOUT_MS,
+                DELAY_LEVEL_30MIN);
     }
 
-    // ==================== 状态变更 ====================
-
-    @Transactional
-    public void updateStatus(Long orderId, Integer targetStatus, String... extraInfo) {
-        Order order = orderMapper.selectById(orderId);
-        if (order == null) {
-            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
-        }
-
-        Integer currentStatus = order.getStatus();
-        Map<Integer, String> allowedTransitions = STATE_MACHINE.get(currentStatus);
-        if (allowedTransitions == null || !allowedTransitions.containsKey(targetStatus)) {
-            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
-        }
-
-        int updated = orderMapper.updateStatusWithLock(orderId, currentStatus, targetStatus);
-        if (updated == 0) {
-            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
-        }
-    }
-
-    /**
-     * 支付回调
-     */
-    @Transactional
-    public void pay(Long orderId) {
-        updateStatus(orderId, 1, LocalDateTime.now().toString());
-    }
-
-    @Transactional
-    public void payByOrderNo(String orderNo) {
-        Order order = orderMapper.selectOne(
-                new LambdaQueryWrapper<Order>().eq(Order::getOrderNo, orderNo));
-        if (order == null) {
-            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
-        }
-        pay(order.getId());
-    }
-
-    /**
-     * 取消订单（用户主动取消）
-     */
-    @Transactional
-    public void doCancelDb(Long orderId, String reason) {
-        updateStatus(orderId, 4);
-        Order update = new Order();
-        update.setId(orderId);
-        update.setCancelReason(reason);
-        update.setCancelTime(LocalDateTime.now());
-        orderMapper.updateById(update);
-    }
+    // ==================== 取消 / 支付 ====================
 
     public void cancel(Long orderId, Long userId, String reason) {
         Order order = orderMapper.selectById(orderId);
@@ -226,54 +215,42 @@ public class OrderService {
         if (!order.getUserId().equals(userId)) {
             throw new BusinessException(ResultCode.FORBIDDEN);
         }
-
-        // Step 1: 本地事务更新订单状态（仅操作 DB）
-        doCancelDb(orderId, reason);
-
-        // Step 2: Feign 调用恢复库存（事务外）
-        List<OrderItem> items = orderItemMapper.findByOrderId(orderId);
-        for (OrderItem item : items) {
-            try {
-                productFeignClient.restoreStock(item.getSkuId(), item.getQuantity());
-            } catch (Exception e) {
-                log.error("取消订单恢复库存失败: orderId={}, skuId={}", orderId, item.getSkuId(), e);
-            }
+        if (!orderTxService.cancelPending(orderId, reason)) {
+            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
         }
-    }
-
-    // ==================== 超时取消（RocketMQ 消费者调用） ====================
-
-    @Transactional
-    public boolean doCancelExpiredDb(Long orderId) {
-        Order order = orderMapper.selectById(orderId);
-        if (order == null || order.getStatus() != 0) {
-            return false;
-        }
-        updateStatus(orderId, 4);
-        Order update = new Order();
-        update.setId(orderId);
-        update.setCancelReason("支付超时，系统自动取消");
-        update.setCancelTime(LocalDateTime.now());
-        orderMapper.updateById(update);
-        return true;
+        restoreStockByOrder(orderId);
     }
 
     public void cancelExpired(Long orderId) {
-        // 只有真正把状态从「待支付」改成「已取消」才回滚库存。
-        // 否则已支付/已取消/不存在的订单再走一遍 restoreStock，会把库存越加越多。
-        if (!doCancelExpiredDb(orderId)) {
+        // 只有真正把状态从「待支付」改成「已取消」才回滚库存，
+        // 否则已支付/已取消的订单再走一遍 restoreStock 会把库存越加越多
+        if (!orderTxService.cancelPending(orderId, "支付超时，系统自动取消")) {
             log.debug("超时取消跳过（订单不存在或状态已变更）: orderId={}", orderId);
             return;
         }
+        restoreStockByOrder(orderId);
+    }
 
-        List<OrderItem> items = orderItemMapper.findByOrderId(orderId);
-        for (OrderItem item : items) {
-            try {
-                productFeignClient.restoreStock(item.getSkuId(), item.getQuantity());
-            } catch (Exception e) {
-                log.error("超时取消恢复库存失败: orderId={}, skuId={}", orderId, item.getSkuId(), e);
-            }
+    /** 支付回调：按订单号更新为已支付，状态机不合法（已取消/已完成）会抛业务异常 */
+    public void payByOrderNo(String orderNo) {
+        Order order = orderMapper.findByOrderNo(orderNo);
+        if (order == null) {
+            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
         }
+        orderTxService.updateStatus(order.getId(), OrderStateMachine.PAID);
+    }
+
+    public OrderPayInfoVO getPayInfo(String orderNo) {
+        Order order = orderMapper.findByOrderNo(orderNo);
+        if (order == null) {
+            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
+        }
+        OrderPayInfoVO vo = new OrderPayInfoVO();
+        vo.setOrderNo(order.getOrderNo());
+        vo.setUserId(order.getUserId());
+        vo.setPayAmount(order.getPayAmount());
+        vo.setStatus(order.getStatus());
+        return vo;
     }
 
     // ==================== 查询 ====================
@@ -281,15 +258,6 @@ public class OrderService {
     public OrderVO getOrderDetail(Long orderId, Long userId) {
         Order order = orderMapper.selectById(orderId);
         if (order == null || !order.getUserId().equals(userId)) {
-            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
-        }
-        return buildOrderVO(order);
-    }
-
-    public OrderVO getByOrderNo(String orderNo) {
-        Order order = orderMapper.selectOne(
-                new LambdaQueryWrapper<Order>().eq(Order::getOrderNo, orderNo));
-        if (order == null) {
             throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
         }
         return buildOrderVO(order);
@@ -304,25 +272,39 @@ public class OrderService {
         return orderMapper.selectPage(page, wrapper);
     }
 
+    public String getStatusDesc(Integer status) {
+        return OrderStateMachine.describe(status);
+    }
+
     // ==================== 内部方法 ====================
 
-    public String getStatusDesc(Integer status) {
-        return STATUS_DESC.getOrDefault(status, "未知");
+    private void restoreStockByOrder(Long orderId) {
+        restoreStock(orderItemMapper.findByOrderId(orderId));
+    }
+
+    /** 库存回补：单个失败只记日志，由对账任务兜底，不能因为回补失败丢掉主流程 */
+    private void restoreStock(List<OrderItem> items) {
+        for (OrderItem item : items) {
+            try {
+                productFeignClient.restoreStock(item.getSkuId(), item.getQuantity());
+            } catch (Exception e) {
+                log.error("库存回滚失败，需对账: orderId={}, skuId={}, quantity={}",
+                        item.getOrderId(), item.getSkuId(), item.getQuantity(), e);
+            }
+        }
     }
 
     private OrderVO buildOrderVO(Order order) {
         OrderVO vo = new OrderVO();
         BeanUtil.copyProperties(order, vo, "items");
-        vo.setStatusDesc(STATUS_DESC.getOrDefault(order.getStatus(), "未知"));
+        vo.setStatusDesc(OrderStateMachine.describe(order.getStatus()));
 
-        List<OrderItem> items = orderItemMapper.findByOrderId(order.getId());
-        List<OrderItemVO> itemVOS = items.stream().map(item -> {
+        List<OrderItemVO> itemVOS = orderItemMapper.findByOrderId(order.getId()).stream().map(item -> {
             OrderItemVO itemVo = new OrderItemVO();
             BeanUtil.copyProperties(item, itemVo);
             return itemVo;
-        }).collect(Collectors.toList());
+        }).toList();
         vo.setItems(itemVOS);
-
         return vo;
     }
 }

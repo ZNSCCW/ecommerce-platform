@@ -33,6 +33,9 @@ public class Order {
 
     private String remark;
 
+    /** 下单幂等键（客户端 Idempotency-Key），(user_id, request_id) 唯一 */
+    private String requestId;
+
     @TableLogic
     private Integer deleted;
 

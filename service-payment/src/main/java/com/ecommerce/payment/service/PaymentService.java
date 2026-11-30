@@ -3,7 +3,9 @@ package com.ecommerce.payment.service;
 import cn.hutool.core.lang.Snowflake;
 import cn.hutool.core.util.IdUtil;
 import com.ecommerce.common.BusinessException;
+import com.ecommerce.common.Result;
 import com.ecommerce.payment.config.PayConfig;
+import com.ecommerce.payment.dto.OrderPayInfoDTO;
 import com.ecommerce.payment.dto.PayRequest;
 import com.ecommerce.payment.dto.PayResponse;
 import com.ecommerce.payment.entity.PayRecord;
@@ -12,9 +14,11 @@ import com.ecommerce.payment.mapper.PayRecordMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.Map;
 
@@ -23,20 +27,20 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class PaymentService {
 
+    private static final Snowflake SNOWFLAKE = IdUtil.getSnowflake(1, 3);
+    private static final String TRADE_SUCCESS = "TRADE_SUCCESS";
+
     private final PayConfig payConfig;
     private final PayRecordMapper payRecordMapper;
     private final OrderFeignClient orderFeignClient;
     private final RocketMQTemplate rocketMQTemplate;
 
     /**
-     * 创建支付
+     * 创建支付。
      *
-     * 当前为模拟模式（mockMode=true），直接返回模拟支付表单。
-     * 集成支付宝时：
-     * 1. 设置 pay.mock-mode=false
-     * 2. 取消 pom.xml 中 alipay-sdk-java 依赖注释
-     * 3. 在 application.yml 中填入真实的沙箱凭证
-     * 4. 取消 PaymentService.createPay 中 AlipayTradePagePayRequest 相关代码注释
+     * <p>安全约束（原实现缺失）：金额与订单号完全由客户端传入，从不核对订单——
+     * 攻击者可以用 0.01 元支付 8999 元订单，或替别人的订单付款。
+     * 现在先调订单服务内部接口核对归属、金额和状态，再落支付流水。
      */
     public PayResponse createPay(PayRequest request, Long userId) {
         if (!payConfig.isMockMode()) {
@@ -44,14 +48,14 @@ public class PaymentService {
                     + "学习环境请设置 pay.mock-mode=true 使用模拟支付；"
                     + "正式集成请按 PayConfig 注释引入 alipay-sdk 并填沙箱凭证");
         }
-        Snowflake snowflake = IdUtil.getSnowflake(1, 3);
-        String payNo = String.valueOf(snowflake.nextId());
 
-        // 创建支付记录（金额统一保留 2 位小数，避免精度歧义）
-        java.math.BigDecimal amount = request.getAmount().setScale(2, java.math.RoundingMode.HALF_UP);
+        OrderPayInfoDTO order = validateOrder(request, userId);
+        BigDecimal amount = order.getPayAmount().setScale(2, RoundingMode.HALF_UP);
+
+        String payNo = String.valueOf(SNOWFLAKE.nextId());
         PayRecord record = new PayRecord();
         record.setPayNo(payNo);
-        record.setOrderNo(request.getOrderNo());
+        record.setOrderNo(order.getOrderNo());
         record.setUserId(userId);
         record.setPayAmount(amount);
         record.setPayChannel(request.getChannel() != null ? request.getChannel() : 1);
@@ -63,23 +67,23 @@ public class PaymentService {
         String totalAmount = amount.toPlainString();
         // 对回调参数做 HMAC 签名：handleNotify 验签通过才允许更新状态，防止伪造回调
         // 签名必须覆盖 trade_status，否则攻击者可篡改该字段而签名仍有效
-        String sign = hmacSign(payNo, tradeNo, "TRADE_SUCCESS", totalAmount);
+        String sign = hmacSign(payNo, tradeNo, TRADE_SUCCESS, totalAmount);
 
         String mockForm = "<form id='alipay-submit' action='" + htmlEscape(payConfig.getNotifyUrl())
                 + "' method='POST'>"
                 + "<input type='hidden' name='out_trade_no' value='" + htmlEscape(payNo) + "'>"
                 + "<input type='hidden' name='trade_no' value='" + htmlEscape(tradeNo) + "'>"
-                + "<input type='hidden' name='trade_status' value='TRADE_SUCCESS'>"
+                + "<input type='hidden' name='trade_status' value='" + TRADE_SUCCESS + "'>"
                 + "<input type='hidden' name='total_amount' value='" + htmlEscape(totalAmount) + "'>"
                 + "<input type='hidden' name='sign' value='" + sign + "'>"
                 + "<input type='submit' value='模拟支付'>"
                 + "</form>";
 
-        log.info("支付创建成功（模拟模式）: payNo={}, orderNo={}", payNo, request.getOrderNo());
+        log.info("支付创建成功（模拟模式）: payNo={}, orderNo={}, amount={}", payNo, order.getOrderNo(), totalAmount);
 
         return PayResponse.builder()
                 .payNo(payNo)
-                .orderNo(request.getOrderNo())
+                .orderNo(order.getOrderNo())
                 .amount(totalAmount)
                 .payForm(mockForm)
                 .qrCode("http://mock-qr-code")
@@ -87,7 +91,39 @@ public class PaymentService {
     }
 
     /**
-     * 处理支付回调通知
+     * 向订单服务确认：订单存在、属于当前用户、金额一致、仍处于待支付。
+     * 任一不满足都拒绝创建支付，避免"付了钱但订单不是你的 / 金额不对"。
+     */
+    private OrderPayInfoDTO validateOrder(PayRequest request, Long userId) {
+        Result<OrderPayInfoDTO> result;
+        try {
+            result = orderFeignClient.getByOrderNo(request.getOrderNo());
+        } catch (Exception e) {
+            log.error("查询订单失败: orderNo={}", request.getOrderNo(), e);
+            throw new BusinessException(503, "订单服务暂不可用，请稍后重试");
+        }
+        if (result == null || result.getData() == null) {
+            throw new BusinessException(400, "订单不存在");
+        }
+        OrderPayInfoDTO order = result.getData();
+        if (!userId.equals(order.getUserId())) {
+            throw new BusinessException(403, "无权支付该订单");
+        }
+        if (order.getStatus() == null || order.getStatus() != 0) {
+            throw new BusinessException(400, "订单状态不允许支付");
+        }
+        BigDecimal amount = request.getAmount().setScale(2, RoundingMode.HALF_UP);
+        if (order.getPayAmount() == null || amount.compareTo(order.getPayAmount().setScale(2, RoundingMode.HALF_UP)) != 0) {
+            throw new BusinessException(400, "支付金额与订单金额不一致");
+        }
+        return order;
+    }
+
+    /**
+     * 处理支付回调通知。
+     *
+     * <p>幂等：以 trade_no 去重 + {@code UPDATE ... WHERE status = 0} 原子迁移，
+     * 多实例并发回调也只会有一个成功，不再依赖 {@code synchronized(this)}。
      */
     public String handleNotify(Map<String, String> params) {
         String payNo = params.get("out_trade_no");
@@ -104,7 +140,7 @@ public class PaymentService {
 
         log.info("支付回调: payNo={}, tradeNo={}, status={}", payNo, tradeNo, tradeStatus);
 
-        if (!"TRADE_SUCCESS".equals(tradeStatus)) {
+        if (!TRADE_SUCCESS.equals(tradeStatus)) {
             return "success";
         }
 
@@ -115,28 +151,29 @@ public class PaymentService {
             return "success";
         }
 
-        String orderNo;
-        // ^ 仅更新支付记录（操作短平快）
-        synchronized (this) {
-            PayRecord record = payRecordMapper.findByPayNo(payNo);
-            if (record == null) {
-                log.error("支付记录不存在: payNo={}", payNo);
-                return "failure";
-            }
-            if (record.getStatus() != 0) {
-                return "success";
-            }
-            record.setTradeNo(tradeNo);
-            record.setStatus(1);
-            record.setPayTime(LocalDateTime.now());
-            record.setNotifyTime(LocalDateTime.now());
-            payRecordMapper.updateById(record);
-            orderNo = record.getOrderNo();
+        PayRecord record = payRecordMapper.findByPayNo(payNo);
+        if (record == null) {
+            log.error("支付记录不存在: payNo={}", payNo);
+            return "failure";
+        }
+        if (record.getStatus() != 0) {
+            return "success";
         }
 
-        // Feign 调用放在事务外，避免长连接
-        notifyOrderService(orderNo);
+        int updated;
+        try {
+            updated = payRecordMapper.markPaid(payNo, tradeNo);
+        } catch (DuplicateKeyException e) {
+            // trade_no 唯一索引兜底：同一笔交易已被并发回调处理
+            log.info("回调并发重复，已按幂等处理: tradeNo={}", tradeNo);
+            return "success";
+        }
+        if (updated == 0) {
+            return "success";
+        }
 
+        // Feign 调用放在状态更新之后、事务之外，避免长事务占连接
+        notifyOrderService(record.getOrderNo());
         return "success";
     }
 
@@ -172,18 +209,20 @@ public class PaymentService {
 
     /** HTML 转义，防止表单值注入 HTML（XSS 向量） */
     private String htmlEscape(String s) {
-        if (s == null) return "";
+        if (s == null) {
+            return "";
+        }
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                 .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     private void notifyOrderService(String orderNo) {
         try {
-            com.ecommerce.common.Result<Void> result = orderFeignClient.payByOrderNo(orderNo);
+            Result<Void> result = orderFeignClient.payByOrderNo(orderNo);
             if (result != null && result.getCode() == 200) {
                 log.info("订单支付状态已更新: orderNo={}", orderNo);
             } else {
-                log.error("订单服务更新支付状态失败");
+                log.error("订单服务更新支付状态失败: orderNo={}, result={}", orderNo, result);
             }
         } catch (Exception e) {
             log.error("Feign 调用订单服务失败", e);
