@@ -5,6 +5,7 @@ import com.ecommerce.product.dto.ProductSearchRequest;
 import com.ecommerce.product.dto.SearchResult;
 import com.ecommerce.product.service.SearchService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -19,7 +20,9 @@ public class SearchController {
         return Result.success(searchService.search(request));
     }
 
+    /** 重建索引是管理动作，GET 只是历史遗留（会改 ES 状态，不是幂等读） */
     @GetMapping("/rebuild-index")
+    @PreAuthorize("hasRole('ADMIN')")
     public Result<Void> rebuildIndex() {
         searchService.createIndex();
         return Result.success();

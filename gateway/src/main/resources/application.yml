@@ -83,11 +83,11 @@ gateway:
       - "GET /api/product/sku/spu/*"
       - "GET /api/product/category/**"
       - "POST /api/product/search"
-      # 秒杀：看活动、看实时库存匿名可访问；下单 / 预热需要登录
-      - "GET /api/seckill/activities"
+      # 秒杀：看活动、活动商品、实时库存匿名可访问；下单 / 预热需要登录
+      - "GET /api/seckill/activities/**"
       - "GET /api/seckill/stock/**"
       # 支付：支付宝异步回调不带用户 token，靠 HMAC 验签防伪造
       - "POST /api/payment/notify"
-      # 网关自身健康检查
-      - "GET /actuator/**"
+      # 网关自身健康检查（只放 health，别把 env/heapdump 暴露到公网）
+      - "GET /actuator/health"
 

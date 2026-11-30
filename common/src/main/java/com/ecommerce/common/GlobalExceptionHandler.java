@@ -60,6 +60,17 @@ public class GlobalExceptionHandler {
         return Result.error(400, "数据已存在，请勿重复操作");
     }
 
+    /**
+     * 方法级鉴权（@PreAuthorize）拒绝时返回统一 JSON，而不是 Spring Security 默认的空 403。
+     * 注意：该异常在进入 Controller 方法前由代理抛出，仍会经过 DispatcherServlet 的异常解析链。
+     */
+    @ExceptionHandler(org.springframework.security.access.AccessDeniedException.class)
+    @ResponseStatus(HttpStatus.FORBIDDEN)
+    public Result<Void> handleAccessDenied(org.springframework.security.access.AccessDeniedException e) {
+        log.warn("权限不足: {}", e.getMessage());
+        return Result.forbidden("无权限访问");
+    }
+
     @ExceptionHandler(Exception.class)
     @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
     public Result<Void> handleException(Exception e) {

@@ -10,18 +10,28 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.Arrays;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
- * 接口日志切面 - 记录请求参数、耗时、响应
+ * 接口日志切面 - 记录请求参数、耗时。
+ *
+ * <p>参数里可能包含密码 / token，落日志前统一脱敏：登录接口的
+ * {@code LoginRequest.toString()} 会带明文密码，原实现直接打出来属于凭据泄露。
  */
 @Slf4j
 @Aspect
 @Component
 public class ApiLogAspect {
 
+    /** 匹配 password=xxx、"password":"xxx"、token: xxx 等形态，保留字段名只打码值 */
+    private static final Pattern SENSITIVE = Pattern.compile(
+            "(?i)(password|passwd|pwd|secret|token|credential)(\\s*[=:]\\s*)(\"?)([^,}\\s\"]*)");
+
+    private static final int MAX_ARG_LENGTH = 500;
+
     @Around("execution(* com.ecommerce..controller..*.*(..))")
     public Object around(ProceedingJoinPoint joinPoint) throws Throwable {
-        // 获取请求信息
         ServletRequestAttributes attrs = (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
         HttpServletRequest request = attrs != null ? attrs.getRequest() : null;
 
@@ -29,19 +39,29 @@ public class ApiLogAspect {
         String uri = request != null ? request.getRequestURI() : "";
         String className = joinPoint.getSignature().getDeclaringTypeName();
         String methodName = joinPoint.getSignature().getName();
-        Object[] args = joinPoint.getArgs();
+        String args = safeArgs(joinPoint.getArgs());
 
         long start = System.currentTimeMillis();
         try {
             Object result = joinPoint.proceed();
-            long elapsed = System.currentTimeMillis() - start;
             log.info("[API] {} {} → {}.{}({}) | 耗时: {}ms", method, uri, className, methodName,
-                    args.length > 0 ? Arrays.toString(args) : "", elapsed);
+                    args, System.currentTimeMillis() - start);
             return result;
         } catch (Exception e) {
-            long elapsed = System.currentTimeMillis() - start;
-            log.error("[API] {} {} → {}.{} | 耗时: {}ms | 异常: {}", method, uri, className, methodName, elapsed, e.getMessage());
+            log.error("[API] {} {} → {}.{} | 耗时: {}ms | 异常: {}", method, uri, className, methodName,
+                    System.currentTimeMillis() - start, e.getMessage());
             throw e;
         }
+    }
+
+    private String safeArgs(Object[] args) {
+        if (args == null || args.length == 0) {
+            return "";
+        }
+        String joined = Arrays.stream(args)
+                .map(arg -> arg == null ? "null" : String.valueOf(arg))
+                .collect(Collectors.joining(", "));
+        String masked = SENSITIVE.matcher(joined).replaceAll("$1$2$3***");
+        return masked.length() > MAX_ARG_LENGTH ? masked.substring(0, MAX_ARG_LENGTH) + "..." : masked;
     }
 }

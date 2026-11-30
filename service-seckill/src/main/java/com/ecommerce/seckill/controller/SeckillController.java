@@ -8,6 +8,7 @@ import com.ecommerce.seckill.entity.SeckillProduct;
 import com.ecommerce.seckill.service.SeckillService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -54,15 +55,11 @@ public class SeckillController {
 
     /**
      * 预热库存（活动开始前调用，仅管理员）
+     * 预热会把 Redis 库存重置为「配置库存 - 已售」，重复调用不会放大库存
      */
     @PostMapping("/warm-up/{activityId}")
-    public Result<Void> warmUp(@RequestAttribute("userId") Long userId,
-                                @RequestAttribute("role") String role,
-                                @PathVariable Long activityId) {
-        // 预热会把 Redis 库存重置为满，必须限制为管理员，防止任意用户刷满库存作弊
-        if (!"ADMIN".equals(role) && !"SUPER_ADMIN".equals(role)) {
-            return Result.forbidden("无权限访问");
-        }
+    @PreAuthorize("hasRole('ADMIN')")
+    public Result<Void> warmUp(@PathVariable Long activityId) {
         seckillService.warmUpStock(activityId);
         return Result.success();
     }

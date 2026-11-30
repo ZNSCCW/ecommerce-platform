@@ -1,8 +1,12 @@
 package com.ecommerce.order.config;
 
+import com.ecommerce.common.security.InternalApiKeyFilter;
+import com.ecommerce.common.security.InternalApiProperties;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -11,10 +15,12 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 
 @Configuration
 @EnableWebSecurity
+@EnableMethodSecurity
 @RequiredArgsConstructor
 public class SecurityConfig {
 
-    private final JwtAuthFilter jwtAuthFilter;
+    private final RedisTemplate<String, Object> redisTemplate;
+    private final InternalApiProperties internalApiProperties;
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -22,12 +28,14 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        // 支付回调/模拟支付接口：/api/order/{id}/pay 与 /api/order/pay-by-order-no
-                        // 注意：不能用 /api/order/**/pay —— Spring 6 PathPatternParser 不允许 ** 后跟其他模式元素，会抛 PatternParseException
-                        .requestMatchers("/api/order/*/pay", "/api/order/pay-by-order-no").permitAll()
+                        // 只有支付服务（带 X-Internal-Token）能改订单支付状态
+                        .requestMatchers("/internal/**").hasRole(InternalApiKeyFilter.ROLE)
                         .anyRequest().authenticated()
                 )
-                .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(new InternalApiKeyFilter(internalApiProperties),
+                        UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(new JwtAuthFilter(redisTemplate),
+                        UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
     }
