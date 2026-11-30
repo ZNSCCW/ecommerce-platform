@@ -197,7 +197,7 @@ public class ProductService {
         // 避免先查后改导致的并发超卖
         int affected = skuMapper.updateStock(skuId, quantity);
         if (affected > 0) {
-            cacheService.evictSpuCache(skuId);
+            evictSpuCacheBySku(skuId);
             return true;
         }
         return false;
@@ -207,9 +207,20 @@ public class ProductService {
     public boolean restoreStock(Long skuId, Integer quantity) {
         int affected = skuMapper.restoreStock(skuId, quantity);
         if (affected > 0) {
-            cacheService.evictSpuCache(skuId);
+            evictSpuCacheBySku(skuId);
             return true;
         }
         return false;
+    }
+
+    /**
+     * 缓存 key 是 spuId，不是 skuId。
+     * 原实现直接 evict(skuId)，等于删了个不存在的 key，SPU 详情的库存会一直脏到 TTL 过期。
+     */
+    private void evictSpuCacheBySku(Long skuId) {
+        Long spuId = skuMapper.findSpuIdById(skuId);
+        if (spuId != null) {
+            cacheService.evictSpuCache(spuId);
+        }
     }
 }

@@ -101,13 +101,21 @@ public class SeckillService {
 
         // 计算活动剩余时长（用于 Redis key 过期）
         long expireSec = java.time.Duration.between(LocalDateTime.now(), activity.getEndTime()).getSeconds();
-        if (expireSec <= 0) expireSec = 3600; // 兜底 1 小时
+        if (expireSec <= 0) {
+            // 已结束的活动不允许再预热：否则会把库存重置成剩余值，配合仍可访问的下单接口造成超卖
+            throw new BusinessException(ResultCode.SECKILL_ENDED);
+        }
 
         List<SeckillProduct> products = productMapper.findByActivityId(activityId);
         for (SeckillProduct p : products) {
             String stockKey = STOCK_PREFIX + activityId + ":" + p.getSkuId();
-            redisTemplate.opsForValue().set(stockKey, String.valueOf(p.getSeckillStock()), expireSec, TimeUnit.SECONDS);
-            log.info("秒杀库存预热: key={}, stock={}, ttl={}s", stockKey, p.getSeckillStock(), expireSec);
+            // 用「配置库存 - 已售」而不是直接写配置库存：
+            // 活动进行中重复调用预热时，直接写满会让已售出的部分重新可抢，造成超卖
+            int sold = orderMapper.countByActivityAndSku(activityId, p.getSkuId());
+            int remaining = Math.max(0, p.getSeckillStock() - sold);
+            redisTemplate.opsForValue().set(stockKey, String.valueOf(remaining), expireSec, TimeUnit.SECONDS);
+            log.info("秒杀库存预热: key={}, configured={}, sold={}, remaining={}, ttl={}s",
+                    stockKey, p.getSeckillStock(), sold, remaining, expireSec);
         }
         // 预热读完 DB 的最新配置，让进程内缓存立即失效，避免继续用旧的活动时间/价格
         configCache.invalidateAll();
@@ -186,7 +194,8 @@ public class SeckillService {
             //   Lua 参数: KEYS[1]=库存key KEYS[2]=限购key ARGV[1]=扣减数量 ARGV[2]=每人限购 ARGV[3]=限购过期秒数
             String stockKey = STOCK_PREFIX + activityId + ":" + skuId;
             String limitKey = LIMIT_PREFIX + activityId + ":" + skuId + ":" + userId;
-            long expireSec = java.time.Duration.between(now, activity.getEndTime()).getSeconds();
+            long expireSec = Math.max(1,
+                    java.time.Duration.between(now, activity.getEndTime()).getSeconds());
 
             Long result = redisTemplate.execute(stockLuaScript,
                     Arrays.asList(stockKey, limitKey),
@@ -280,11 +289,16 @@ public class SeckillService {
                 // 值异常按无缓存处理，走 DB 兜底
             }
         }
-        // Redis 无数据则查 DB
+        // Redis 无数据则查 DB：返回「配置库存 - 已售」，而不是配置库存本身，
+        // 否则 key 过期后接口会一直显示还有货
         SeckillProduct product = productMapper.selectOne(
                 new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SeckillProduct>()
                         .eq(SeckillProduct::getActivityId, activityId)
                         .eq(SeckillProduct::getSkuId, skuId));
-        return product != null ? product.getSeckillStock() : 0;
+        if (product == null) {
+            return 0;
+        }
+        int sold = orderMapper.countByActivityAndSku(activityId, skuId);
+        return Math.max(0, product.getSeckillStock() - sold);
     }
 }

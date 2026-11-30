@@ -26,4 +26,8 @@ public interface SkuMapper extends BaseMapper<Sku> {
      */
     @Update("UPDATE t_sku SET stock = stock + #{quantity} WHERE id = #{skuId} AND deleted = 0")
     int restoreStock(Long skuId, Integer quantity);
+
+    /** 库存变更后要失效 SPU 详情缓存，需要由 skuId 反查 spuId */
+    @Select("SELECT spu_id FROM t_sku WHERE id = #{skuId} AND deleted = 0")
+    Long findSpuIdById(Long skuId);
 }
