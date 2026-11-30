@@ -18,7 +18,7 @@
     <packaging>pom</packaging>
 
     <name>Ecommerce Platform</name>
-    <description>微服务架构电商平台 - 简历项目</description>
+    <description>微服务架构电商平台（用户 / 商品 / 订单 / 秒杀 / 支付）</description>
 
     <modules>
         <module>common</module>

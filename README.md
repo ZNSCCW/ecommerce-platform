@@ -1,7 +1,12 @@
-# 微服务架构电商平台
+# 微服务电商平台
 
-> 从 0 到 1 搭建的微服务电商平台，包含用户、商品、订单、秒杀、支付五大核心服务。  
-> 简历项目，技术栈覆盖 Spring Cloud Alibaba 全栈生态。
+[![CI](https://github.com/ZNSCCW/ecommerce-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/ZNSCCW/ecommerce-platform/actions/workflows/ci.yml)
+[![Java](https://img.shields.io/badge/Java-17-007396?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/17/)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.5-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> 基于 Spring Boot 3.2 + Spring Cloud Alibaba 的微服务电商平台，覆盖用户、商品、订单、秒杀、支付五条核心链路。
+> 关注高并发下的库存正确性、服务间最终一致性与可运维性，附带压测方案、实测数据与故障复盘。
 
 ---
 
@@ -61,6 +66,7 @@ graph TB
     Payment --> MySQL
     Payment --> RMQ
     Payment --> Order
+    Payment --> Seckill
     
     Admin[Spring Boot Admin :8090] --> User
     Admin --> Product
@@ -111,8 +117,8 @@ graph TB
 | `service-user` | 8081 | 用户服务：注册/登录/JWT/RBAC（角色/权限表 + `@PreAuthorize`） |
 | `service-product` | 8082 | 商品服务：CRUD/ES搜索/Redis缓存（写接口 ADMIN） |
 | `service-order` | 8083 | 订单服务：状态机/Feign/延迟取消/下单幂等 |
-| `service-seckill` | 8084 | 秒杀服务：Redis+Lua/MQ削峰/Outbox/限流 |
-| `service-payment` | 8085 | 支付服务：模拟支付/回调 HMAC 验签 + 金额归属校验 + 原子幂等 |
+| `service-seckill` | 8084 | 秒杀服务：Redis+Lua/MQ削峰/Outbox 租约/超时对账/退款 |
+| `service-payment` | 8085 | 支付服务：双订单来源路由/回调 HMAC 验签/原子幂等/退款 |
 
 ---
 
@@ -248,6 +254,7 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 | 方法 | 路径 | 说明 | 需登录 |
 |------|------|------|--------|
 | POST | `/api/payment` | 创建支付 | ✅ |
+| POST | `/api/payment/refund` | 退款（ADMIN，幂等） | ✅ |
 | POST | `/api/payment/notify` | 支付回调 | ❌（支付宝回调） |
 
 ---
@@ -271,6 +278,35 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 - **击穿**：Redisson 分布式锁 + 双重检测
 - **穿透**：空值缓存（短 TTL 60s）
 - **雪崩**：随机过期时间（基础 TTL + 0–300s 随机偏移）
+
+### 秒杀支付闭环与对账（V3）
+
+秒杀单与普通单分表，但支付链路统一：
+
+```
+秒杀建单（t_seckill_order, status=0, expire_time）
+    → 支付服务按订单号路由：先查订单服务，再查秒杀服务（order_source）
+    → 回调验签 → 条件更新支付流水 → 回写秒杀单
+    → 30 分钟未支付：延迟消息 + 对账任务双保险取消，回补 Redis/SKU 库存
+    → 已支付退款：1→3，回补库存
+```
+
+- 真实库存扣减结果用 `stock_deducted` 落库，消费重试不会重复扣；
+- 扣减返回失败（非异常）立即取消订单 + 回补 Redis，消息 ack，不再进 DLQ；
+- 重试耗尽/延迟消息丢失的订单，由 `@Scheduled` 对账任务按 `expire_time`、`created_at` 兜底。
+
+### 本地消息表多实例投递（V3）
+
+```
+claimPending  : UPDATE ... SET status=3, claimed_by=实例ID, lease_until=NOW()+30s
+                WHERE status=0 ORDER BY id LIMIT N
+findClaimed   : 只查 status=3 AND claimed_by=本实例
+releaseExpired: 租约过期仍停在 status=3 的消息放回 status=0
+```
+
+- 互斥在数据库行锁层，不依赖 JVM `synchronized`；
+- 实例崩溃后，租约到期由其他实例接管，不会永久卡住；
+- 语义是 at-least-once，消费端用唯一索引 + `stock_deducted` 做幂等。
 
 ### 订单状态机
 
@@ -366,19 +402,19 @@ V2 的设计：
 mvn test
 ```
 
-当前共 **62 个单测**（common 9 / gateway 7 / order 28 / payment 9 / seckill 5 / product 4），全部通过：
+当前共 **102 个单测**（common 9 / gateway 7 / order 35 / payment 12 / seckill 35 / product 4），全部通过：
 
 - 单测不依赖 MySQL / Redis / MQ：外部依赖用 Mockito 隔离，`mvn test` 在任意机器可直接跑；
-- 覆盖范围：订单状态机与补偿/幂等、支付金额与归属校验、HMAC 验签与回调幂等、秒杀预热与库存兜底、
-  内部接口鉴权、商品缓存失效、JWT 与网关白名单；
+- 覆盖范围：订单状态机与补偿/幂等/退款、支付金额与归属校验、双订单来源路由、HMAC 验签与回调幂等、
+  秒杀建单-扣库存-超时取消-退款-对账、Outbox 租约抢占、内部接口鉴权、商品缓存失效、JWT 与网关白名单；
 - 集成测试（真实 MySQL/Redis/MQ）未纳入默认流程，避免本地没起中间件就红。
 
 ---
 
 ## 踩坑与修复记录
 
-> 开发/联调中发现并已修复的关键问题，作为复盘与面试素材。
-> #1–#6 是历史记录，#7–#10 是 V2 安全与事务加固（本轮改动，未提交前以工作区为准）。
+> 开发/联调中发现并已修复的关键问题，作为复盘记录。
+> #1–#6 是早期问题，#7–#10 是 V2 安全与事务加固。
 
 ### 1. JwtAuthFilter 未填充 SecurityContext → 业务接口全 401（P0）
 
@@ -591,13 +627,16 @@ mvn test
 - **混合流量未测**：依赖 Elasticsearch，本轮未启动，`tools/loadtest` 里已备好 `--scenario mixed`。
 - **稳定性未验证**：单轮 8–11 秒突发，没有做 10 分钟以上长稳，也没看 JVM 老年代增长与 Full GC。
 - **高可用未验证**：Redis / MySQL / RocketMQ / Nacos 都是单实例，主从、故障转移、Sentinel 流控规则都不在本轮范围。
-- **秒杀订单没接支付**：秒杀单落在 `db_seckill.t_seckill_order`，支付服务的 `payByOrderNo` 查的是 `db_order`，
-  所以秒杀单目前止步于“建单”，既不能支付也没有超时取消。要做完整闭环，需要把秒杀单同步成订单服务的订单，或让支付服务支持双订单源。
-- **Outbox 只适合单实例**：`findPending` 没有 claim/lease，两个实例会同时捞到同一批消息重复投递；
-  消费端靠 `uk_user_activity` 兜底，但会多打一轮重复消费。多实例部署前应加 `claimed_by + 租约` 或 `FOR UPDATE SKIP LOCKED`。
-- **消费最终失败无补偿**：秒杀消费重试 16 次进 DLQ 后，Redis 已扣的库存不会自动回补，需要 DLQ 消费者或对账任务。
-- **退款未实现**：支付成功后如果订单已被取消（状态机拒绝 0→1），当前只记录错误并让 MQ 重投，
-  没有退款/关单流程；真实支付接进来前必须补这块。
+- **秒杀单与普通单仍是两套表**：支付服务需要按 `order_source` 双来源路由，属于可用但不够彻底的方案；
+  更彻底的做法是秒杀只做流量入口、统一落订单服务，已列为演进方向。
+- **Outbox 是 at-least-once**：多实例/崩溃恢复时可能重复投递，消费端靠 `uk_user_activity` + `stock_deducted` 幂等；
+  死信队列的人工重放工具未做。
+- **扣库存与标记之间仍有崩溃窗口**：真实库存扣成功、`stock_deducted` 尚未落库时进程崩溃，重试会再扣一次；
+  要彻底闭合需要商品侧库存流水幂等表（按 orderNo 去重），当前靠对账与人工兜底。
+- **退款范围有限**：只支持已支付未发货（1→5），已发货退款、部分退款、真实支付网关退款未实现（当前为模拟退款）。
+- **对账任务是单实例 `@Scheduled`**：多实例会重复执行，操作本身幂等但会产生重复 Feign 调用；
+  生产应换成分布式调度（XXL-JOB / ElasticJob）并加执行锁。
+- **V3 新链路未压测**：秒杀支付、对账、Outbox 租约只做了单测，没有重新跑端到端压测，旧压测数据不能代表新版本。
 
 > 一句话概括：**在这台单机上，最大的瓶颈是日志（改完 5.6 倍），继续优化的收益已被同机噪声淹没** ——
 > 这不是「系统只能做到 600 多 TPS」，而是「再往上测需要独立压测机」。
@@ -612,14 +651,17 @@ mvn test
 
 ```
 ecommerce-platform/
+├── .github/workflows/ci.yml     # CI：mvn verify
 ├── docker-compose.yml           # 中间件编排
 ├── pom.xml                      # Maven 父工程
+├── LICENSE                      # MIT
 ├── docs/
 │   ├── init.sql                 # 全量建库建表脚本
 │   ├── testing.md               # 功能测试流程
 │   ├── benchmark.md             # 压测方案（含失效方案复盘）
 │   └── migrations/              # 增量变更脚本（已有库升级用）
-│       └── V2__security_hardening.sql
+│       ├── V2__security_hardening.sql
+│       └── V3__seckill_payment_outbox.sql
 ├── tools/loadtest/              # 压测工具（零依赖 Python）
 │   ├── seckill_bench.py         # 秒杀/商品/混合流量压测器
 │   ├── README.md                # 执行手册

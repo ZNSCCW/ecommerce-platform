@@ -214,6 +214,23 @@ curl -s -X POST "http://localhost:8080/api/order/pay-by-order-no?orderNo=<任意
 应返回 404（网关无此路由）；直连订单服务 `:8083` 也只会命中 Security 的 authenticated 规则。
 支付状态只能由支付服务在 HMAC 验签通过后，走 `POST /internal/order/pay-by-order-no + X-Internal-Token` 修改。
 
+### 退款（管理员）
+
+> 只支持已支付未发货订单（普通单 1→5，秒杀单 1→3），重复调用幂等。
+> 秒杀单退款会同时回补 Redis 库存与真实 SKU 库存。
+
+```bash
+curl -s -X POST http://localhost:8080/api/payment/refund -H "Content-Type: application/json" -H "Authorization: Bearer <管理员Token>" -d "{\"orderNo\":\"<订单号>\",\"reason\":\"用户申请退款\"}"
+```
+
+验证：
+
+```sql
+SELECT status FROM db_payment.t_pay_record WHERE order_no = '<订单号>';   -- 3=已退款
+SELECT status FROM db_order.t_order WHERE order_no = '<订单号>';          -- 5=已退款（普通单）
+SELECT status FROM db_seckill.t_seckill_order WHERE order_no = '<订单号>';-- 3=已退款（秒杀单）
+```
+
 ---
 
 ## 5. 秒杀测试
@@ -275,6 +292,36 @@ SELECT id, order_no, user_id, activity_id, sku_id, seckill_price, status FROM db
 ```
 
 秒杀订单 `status=0`（待支付），同时商品真实库存被 Feign 扣减。
+
+### 秒杀订单支付
+
+秒杀单与普通单分表，但支付接口不变（服务端按订单号自动路由）：
+
+```bash
+curl -s -X POST http://localhost:8080/api/payment -H "Content-Type: application/json" -H "Authorization: Bearer %TOKEN%" -d "{\"orderNo\":\"<t_seckill_order.order_no>\",\"amount\":7999.00}"
+```
+
+把返回的 payForm 字段按第 4 节的方式 POST 到 `/api/payment/notify`，回调成功后：
+
+```sql
+SELECT order_no, status, pay_time, stock_deducted FROM db_seckill.t_seckill_order WHERE order_no = '<orderNo>';
+SELECT order_no, order_source, status FROM db_payment.t_pay_record WHERE order_no = '<orderNo>';
+```
+
+预期 `t_seckill_order.status=1`、`t_pay_record.order_source=1`、`t_pay_record.status=1`。
+
+### 秒杀超时与对账
+
+把订单改成已超时，等对账任务（默认 60s）处理：
+
+```sql
+UPDATE db_seckill.t_seckill_order SET expire_time = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE order_no = '<orderNo>';
+```
+
+预期：`status=2`、`cancel_reason='支付超时，系统自动取消'`，Redis 库存 +1、真实 SKU 库存回补。
+
+> 延迟消息（30 分钟）和对账任务是双保险；即使 MQ 消息丢了，对账也会按 `expire_time` 取消。
+> 消费端「建单后 5 分钟仍未扣真实库存」的异常单也会被对账任务回补，对应 `stock_deducted=0`。
 
 ### 重复测试注意事项
 

@@ -1,7 +1,7 @@
 # 压测方案
 
 > 工具：`tools/loadtest/seckill_bench.py`（零依赖 Python，脚本化、可复现、自带超卖校验）。  
-> 原则：**没跑出来的数字不进简历**。旧版本里那组「预期结果」是设计目标，不是实测值。
+> 原则：**没跑出来的数字不写进文档**。旧版本里那组「预期结果」是设计目标，不是实测值。
 
 ---
 
@@ -324,7 +324,7 @@ python tools/loadtest/seckill_bench.py --scenario mixed --concurrency 200 --dura
 
 ## 8. 附录：JMeter 等价配置（要交 JMeter 版时用）
 
-如果面试方要求 JMeter 报告，按下面配，**仍然要遵守第 0 节的三条修正**：
+如果需要 JMeter 原始报告，按下面配，**仍然要遵守第 0 节的三条修正**：
 
 1. **用户**：`CSV Data Set Config` 读取预生成的 5000 行 `token,username`，`Recycle on EOF = false`；
 2. **线程组**：线程数 = 并发（建议 300），Ramp-up = 0，循环 = 1，勾选 `Same user on each iteration`（避免循环内换 token）；
@@ -397,7 +397,7 @@ python tools/loadtest/seckill_bench.py --scenario mixed --concurrency 200 --dura
 
 ---
 
-## 10. 面试口径
+## 10. 报数口径
 
 - **真的跑过**：报 `并发 / TPS / P99 / 错误率`，并主动说出「同一台机器上压的，绝对值不代表生产，看的是缓存前后、拐点位置」；
 - **没跑成**：只说设计（「每个用户一个 token、库存要 ≥ 并发、要校验超卖」），
