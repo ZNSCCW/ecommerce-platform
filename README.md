@@ -106,13 +106,13 @@ graph TB
 | 模块 | 端口 | 说明 |
 |------|------|------|
 | `gateway` | 8080 | 统一网关：路由转发、跨域、统一鉴权（白名单 + JWT 验签 + Redis 黑名单，失败直接 401） |
-| `common` | — | 公共模块：响应体、异常、JWT 工具、配置 |
+| `common` | — | 公共模块：响应体、异常、JWT 工具、统一鉴权过滤器基类、内部接口密钥校验、配置 |
 | `ecommerce-admin` | 8090 | Spring Boot Admin 监控面板 |
-| `service-user` | 8081 | 用户服务：注册/登录/JWT/RBAC 权限 |
-| `service-product` | 8082 | 商品服务：CRUD/ES搜索/Redis缓存 |
-| `service-order` | 8083 | 订单服务：状态机/Feign/延迟取消 |
-| `service-seckill` | 8084 | 秒杀服务：Redis+Lua/MQ削峰/限流 |
-| `service-payment` | 8085 | 支付服务：沙箱对接/回调幂等 |
+| `service-user` | 8081 | 用户服务：注册/登录/JWT/RBAC（角色/权限表 + `@PreAuthorize`） |
+| `service-product` | 8082 | 商品服务：CRUD/ES搜索/Redis缓存（写接口 ADMIN） |
+| `service-order` | 8083 | 订单服务：状态机/Feign/延迟取消/下单幂等 |
+| `service-seckill` | 8084 | 秒杀服务：Redis+Lua/MQ削峰/Outbox/限流 |
+| `service-payment` | 8085 | 支付服务：模拟支付/回调 HMAC 验签 + 金额归属校验 + 原子幂等 |
 
 ---
 
@@ -183,6 +183,9 @@ java -jar ecommerce-platform/service-seckill/target/service-seckill-1.0.0.jar
 java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 ```
 
+> **部署前必须改的配置**：`JWT_SECRET`（Token 签名密钥）、`INTERNAL_API_KEY`（服务间内部接口密钥）、
+> 各服务 `application.yml` 里的 MySQL 口令。三者都有开发默认值，直接用等于没设防。
+
 ### 4. 验证
 
 | 地址 | 说明 |
@@ -228,6 +231,8 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 | GET | `/api/order/{id}` | 订单详情 | ✅ |
 | GET | `/api/order/page` | 我的订单列表 | ✅ |
 | POST | `/api/order/{id}/cancel` | 取消订单 | ✅ |
+
+> 下单建议带 `Idempotency-Key: <uuid>` 请求头：同一个 key 重复提交只会产生一笔订单。
 
 ### 秒杀服务
 
@@ -289,11 +294,52 @@ OPTIONS / 白名单              → 直接放行
         → 失败：直接 401 {"code":401,"msg":"未登录 | Token无效 | Token已失效"}
 ```
 
-- **白名单集中在 `gateway.auth.whitelist`**（格式 `METHOD /ant/path`）：注册/登录/刷新、商品前台只读（spu 列表/详情、sku 列表、分类树、搜索）、秒杀活动与库存查询、支付回调、`actuator`；`/api/product/internal/**` 故意不放进去——内部接口只给服务间 Feign 直连用；
+- **白名单集中在 `gateway.auth.whitelist`**（格式 `METHOD /ant/path`）：注册/登录/刷新、商品前台只读（spu 列表/详情、sku 列表、分类树、搜索）、秒杀活动/活动商品/库存查询、支付回调、`actuator/health`；`/api/product/internal/**` 故意不放进去——内部接口只给服务间 Feign 直连用；
 - **为什么不复用 `common` 的 `JwtUtil`**：common 是 Servlet 栈（starter-web + MyBatis-Plus）的聚合模块，网关是 WebFlux，引入后会直接报 *Spring MVC found on classpath*；所以网关只保留验签那段，密钥来源与 common 保持一致（`JWT_SECRET` 环境变量 → `jwt.secret` → 开发默认值）；
 - **额外校验 `type=access`**：refresh token 有效期 7 天，如果允许它当 access 用，等于把会话有效期放大 14 倍；
 - **服务侧 `JwtAuthFilter` 保留不动**，形成「网关入口认证 + 服务侧防御性校验」双保险：网关收敛入口、集中维护白名单，服务侧防内网直连绕过网关；
 - 代价：每请求多一次 Redis `EXISTS`（黑名单）。200 并发实测吞吐差约 3%，在噪声范围内（见下方压测数据）。
+
+### 内部接口鉴权（V2）
+
+服务间 Feign 调用的内部接口（扣库存、改支付状态）原来靠 `permitAll` + “内网隔离”。
+服务端口直接暴露在宿主机上时，任何能访问 8081–8085 的进程都能调
+`PUT /api/product/internal/sku/stock/deduct` 把库存扣光，或者把任意订单改成已支付。
+
+V2 的设计：
+
+- 路径统一收敛到 `/internal/**`（订单服务）或 `/api/xxx/internal/**`（商品服务），网关不路由 `/internal/**`；
+- 服务侧新增 `InternalApiKeyFilter`，校验 `X-Internal-Token`（环境变量 `INTERNAL_API_KEY`，
+  缺省值只用于本地），校验通过才写入 `ROLE_INTERNAL`；
+- `SecurityConfig` 对内部路径要求 `hasRole("INTERNAL")`，不再 `permitAll`；
+- Feign 侧由 `InternalFeignConfig` 的 `RequestInterceptor` 自动加头，业务代码无感。
+
+顺带修掉一个越权：`/api/order/{id}/pay` 与 `/api/order/pay-by-order-no` 已删除，
+支付状态只能由支付服务走内部接口修改。
+
+### 支付安全：金额与归属校验（V2）
+
+原 `createPay` 直接信任客户端传来的 `orderNo` 和 `amount`，0.01 元就能给 8999 元的订单发起支付，
+还能替别人的订单付款。现在先调订单服务内部接口 `GET /internal/order/by-no/{orderNo}`，核对：
+
+1. 订单存在；2. `order.userId == 当前用户`；3. 状态为待支付；4. `amount == order.payAmount`。
+
+回调侧把 `synchronized(this)` 换成 `UPDATE t_pay_record SET status = 1, trade_no = ? WHERE pay_no = ? AND status = 0`
+的原子迁移，并给 `trade_no` 加唯一索引：多实例并发回调也只处理一次，重复回调直接返回 `success`。
+
+### 事务边界与下单幂等（V2）
+
+- 原 `createOrder` 直接 `this.doCreateOrder()`，`@Transactional` 因**自调用不经过代理**而不生效，
+  订单主表/明细实际是逐条自动提交的；现在拆出 `OrderTxService`，跨 Bean 调用才会走代理，本地多表写入一个事务；
+- 扣库存中途失败 → 回滚已扣部分；本地建单失败 → 回补库存；延迟取消消息发送失败 → 立即取消订单并回补，避免“永不超时”的挂单；
+- 下单支持 `Idempotency-Key`，`(user_id, request_id)` 唯一索引兜底，双击/重试不会产生两笔订单、也不会扣两次库存；
+- 订单状态机抽成 `OrderStateMachine`（可单测），`pay_time` 只在流转到「已支付」时写入。
+
+### 商品与秒杀的 RBAC（V2）
+
+- 商品创建/更新/删除/上下架、SKU 写操作、ES 重建索引都加了 `@PreAuthorize("hasRole('ADMIN')")`；
+- 秒杀预热的“ADMIN 校验”从手写 if 改成方法级鉴权；
+- 5 份复制粘贴的 `JwtAuthFilter` 收敛为 `common` 里的 `BaseJwtAuthFilter`，各服务只声明自己的匿名白名单。
 
 ---
 
@@ -307,18 +353,32 @@ OPTIONS / 白名单              → 直接放行
 | 2 | 商品浏览 | ✅ 分页/详情正常 |
 | 3 | 下单 | ✅ 订单创建，Feign 取真实价格 |
 | 4 | 取消订单（待支付） | ✅ 状态机流转 + Feign 恢复库存 |
-| 5 | 支付（createPay + 回调验签） | ✅ HMAC 验签通过，订单 → 已支付 |
+| 5 | 支付（createPay + 回调验签 + 金额归属校验） | ✅ HMAC 验签通过，订单 → 已支付；金额/归属不符拒绝；重复回调幂等 |
 | 6 | 秒杀预热（管理员） | ✅ ADMIN 权限校验 |
 | 7 | 秒杀 | ✅ Lua 扣库存 → MQ 削峰 → 异步建单 |
 | 8 | 网关统一鉴权（2026-10-28） | ✅ 白名单放行 / 缺 token 401 / refresh 冒充 access 401 / 登出后黑名单立即生效 |
 
 完整测试流程见 `docs/testing.md`。
 
+### 自动化测试
+
+```bash
+mvn test
+```
+
+当前共 **62 个单测**（common 9 / gateway 7 / order 28 / payment 9 / seckill 5 / product 4），全部通过：
+
+- 单测不依赖 MySQL / Redis / MQ：外部依赖用 Mockito 隔离，`mvn test` 在任意机器可直接跑；
+- 覆盖范围：订单状态机与补偿/幂等、支付金额与归属校验、HMAC 验签与回调幂等、秒杀预热与库存兜底、
+  内部接口鉴权、商品缓存失效、JWT 与网关白名单；
+- 集成测试（真实 MySQL/Redis/MQ）未纳入默认流程，避免本地没起中间件就红。
+
 ---
 
 ## 踩坑与修复记录
 
-> 开发/联调中发现并已修复的关键问题，作为复盘与面试素材。全部已提交并推送。
+> 开发/联调中发现并已修复的关键问题，作为复盘与面试素材。
+> #1–#6 是历史记录，#7–#10 是 V2 安全与事务加固（本轮改动，未提交前以工作区为准）。
 
 ### 1. JwtAuthFilter 未填充 SecurityContext → 业务接口全 401（P0）
 
@@ -335,6 +395,8 @@ OPTIONS / 白名单              → 直接放行
 **根因**：`requestMatchers("/api/order/**/pay")` 里 `/**` 后面还跟 `/pay`——Spring 6 的 `PathPatternParser`（MvcRequestMatcher 底层）**不允许 `**` 后跟其他模式元素**，解析时抛 `PatternParseException`。
 
 **修复**：改为 `/api/order/*/pay`（单段通配）。同时给 JwtAuthFilter 的 catch 补上 `log.error`（原静默吞异常导致排查困难）。
+
+> V2 后续：这个接口本身是越权入口，已被整体删除（见 #7），现在支付状态只能走 `/internal/order/**`。
 
 ### 3. 秒杀 lockKey 与 orderedKey 同 key → 永远"请勿重复下单"（P0）
 
@@ -368,6 +430,32 @@ OPTIONS / 白名单              → 直接放行
 **修复**：网关不依赖 `common`，只带 `jjwt` 三个包和一个 40 行的 `JwtVerifier`，密钥读取逻辑与 common 完全一致（`JWT_SECRET` 环境变量 → `jwt.secret` → 开发默认值）。顺带把 `type=access` 的校验也放在这里。
 
 **教训**：模块复用的前提是「运行模型一致」。Servlet 的公共模块不能直接给 WebFlux 用，反过来也一样。
+
+### 7. 支付接口暴露在业务路径且 permitAll → 任意用户可改任意订单（P0，V2 修复）
+
+**现象**：`POST /api/order/{id}/pay` 与 `/api/order/pay-by-order-no` 在订单服务的 `SecurityConfig` 里是 `permitAll`，且 `pay()` 没有归属校验。任何注册用户拿到订单号就能把订单改成「已支付」，完全绕过支付。
+
+**根因**：把“支付回调”当成了业务接口，放在 `/api/order/**` 下；网关虽然要求登录，但登录用户本来就不可信。
+
+**修复**：删除两个公开接口；支付服务改调 `/internal/order/pay-by-order-no`，路径带 `X-Internal-Token`，网关不路由 `/internal/**`。
+
+### 8. 支付金额完全由客户端决定（P0，V2 修复）
+
+**现象**：`createPay` 直接使用 `request.getAmount()`，从不查订单——0.01 元能支付 8999 元订单，也能替别人付款。
+
+**修复**：先调订单服务内部接口核对 `userId / payAmount / status`，任一不符直接拒绝；支付流水金额取订单的 `payAmount`，不取请求值。
+
+### 9. `@Transactional` 自调用失效 → 下单不是原子的（P1，V2 修复）
+
+**现象**：`createOrder` 内部直接 `this.doCreateOrder()`，`doCreateOrder` 上的 `@Transactional` 被 AOP 代理绕过；订单主表和明细逐条自动提交，第二条明细失败会留下“有单头没明细”的脏数据，而库存已经扣了。
+
+**修复**：拆出 `OrderTxService`（跨 Bean 调用才走代理），本地多表写入一个事务；同时补上扣库存失败回滚、建单失败回补、延迟消息发送失败立即取消。
+
+### 10. 内部接口 `permitAll` + 5 份 JwtAuthFilter 漂移（P1，V2 修复）
+
+**现象**：`/api/product/internal/**` 匿名可达（服务端口直连即可扣库存）；5 个服务的 `JwtAuthFilter` 各写各的，有的填 SecurityContext、有的解析 role，修一个 bug 要改 5 处。
+
+**修复**：`InternalApiKeyFilter` + `ROLE_INTERNAL` 统一内部接口鉴权；`BaseJwtAuthFilter` 收敛公共逻辑，各服务只保留 20 行白名单声明。
 
 ---
 
@@ -503,6 +591,13 @@ OPTIONS / 白名单              → 直接放行
 - **混合流量未测**：依赖 Elasticsearch，本轮未启动，`tools/loadtest` 里已备好 `--scenario mixed`。
 - **稳定性未验证**：单轮 8–11 秒突发，没有做 10 分钟以上长稳，也没看 JVM 老年代增长与 Full GC。
 - **高可用未验证**：Redis / MySQL / RocketMQ / Nacos 都是单实例，主从、故障转移、Sentinel 流控规则都不在本轮范围。
+- **秒杀订单没接支付**：秒杀单落在 `db_seckill.t_seckill_order`，支付服务的 `payByOrderNo` 查的是 `db_order`，
+  所以秒杀单目前止步于“建单”，既不能支付也没有超时取消。要做完整闭环，需要把秒杀单同步成订单服务的订单，或让支付服务支持双订单源。
+- **Outbox 只适合单实例**：`findPending` 没有 claim/lease，两个实例会同时捞到同一批消息重复投递；
+  消费端靠 `uk_user_activity` 兜底，但会多打一轮重复消费。多实例部署前应加 `claimed_by + 租约` 或 `FOR UPDATE SKIP LOCKED`。
+- **消费最终失败无补偿**：秒杀消费重试 16 次进 DLQ 后，Redis 已扣的库存不会自动回补，需要 DLQ 消费者或对账任务。
+- **退款未实现**：支付成功后如果订单已被取消（状态机拒绝 0→1），当前只记录错误并让 MQ 重投，
+  没有退款/关单流程；真实支付接进来前必须补这块。
 
 > 一句话概括：**在这台单机上，最大的瓶颈是日志（改完 5.6 倍），继续优化的收益已被同机噪声淹没** ——
 > 这不是「系统只能做到 600 多 TPS」，而是「再往上测需要独立压测机」。
@@ -522,7 +617,9 @@ ecommerce-platform/
 ├── docs/
 │   ├── init.sql                 # 全量建库建表脚本
 │   ├── testing.md               # 功能测试流程
-│   └── benchmark.md             # 压测方案（含失效方案复盘）
+│   ├── benchmark.md             # 压测方案（含失效方案复盘）
+│   └── migrations/              # 增量变更脚本（已有库升级用）
+│       └── V2__security_hardening.sql
 ├── tools/loadtest/              # 压测工具（零依赖 Python）
 │   ├── seckill_bench.py         # 秒杀/商品/混合流量压测器
 │   ├── README.md                # 执行手册

@@ -48,6 +48,10 @@ curl -s -X POST http://localhost:8080/api/seckill -H "Content-Type: application/
 curl -s http://localhost:8080/api/product/internal/sku/1
 ```
 
+即使带上普通用户 token 也应 401：内部接口要求 `X-Internal-Token`（服务间共享密钥），
+网关不路由 `/internal/**`，商品服务的 `/api/product/internal/**` 也由 `InternalApiKeyFilter` 拦截。
+缺头/错头都返回 `{"code":401,"msg":"内部接口鉴权失败"}`。
+
 ### 1.4 refresh token 不能当 access 用 → 401
 
 用登录返回的 `refreshToken` 当 access token 请求：
@@ -169,16 +173,20 @@ curl -s -X POST http://localhost:8080/api/order/<订单A的id>/cancel -H "Author
 ### 再创建订单（记为订单 B，用于支付演示）
 
 > 订单 A 已取消，支付演示需要一笔「待支付」订单，因此再下一单。
+> 请求头建议带 `Idempotency-Key`（任意 UUID）：同一个 key 重复提交只会产生一笔订单，
+> 不带也可以，但双击/重试会各下一单。
 
 ```bash
-curl -s -X POST http://localhost:8080/api/order -H "Content-Type: application/json" -H "Authorization: Bearer %TOKEN%" -d "{\"items\":[{\"skuId\":1,\"quantity\":1}]}"
+curl -s -X POST http://localhost:8080/api/order -H "Content-Type: application/json" -H "Authorization: Bearer %TOKEN%" -H "Idempotency-Key: 9f2c1b7e-4d3a-4f2b-9c1e-000000000001" -d "{\"items\":[{\"skuId\":1,\"quantity\":1}]}"
 ```
 
 ### 模拟支付（订单 B）
 
 > 回调必须带 `createPay` 签发的 HMAC 签名（sign 覆盖 payNo|tradeNo|trade_status|total_amount），否则验签失败返回 `failure`。
+> **金额必须等于订单的 payAmount**，且订单必须属于当前用户、处于待支付：原实现不校验，
+> 0.01 元也能“支付”8999 元订单；现在会返回 `400 支付金额与订单金额不一致`。
 
-**Step 1：创建支付单**（接口是 `POST /api/payment`，不是 /create；orderNo 填订单 B 的订单号）
+**Step 1：创建支付单**（接口是 `POST /api/payment`，不是 /create；orderNo 填订单 B 的订单号，amount 必须与订单金额一致）
 
 ```bash
 curl -s -X POST http://localhost:8080/api/payment -H "Content-Type: application/json" -H "Authorization: Bearer %TOKEN%" -d "{\"orderNo\":\"<订单B的orderNo>\",\"amount\":8999.00}"
@@ -193,6 +201,18 @@ curl -s -X POST "http://localhost:8080/api/payment/notify" -H "Content-Type: app
 ```
 
 返回 `success` 后订单 B 状态变为「已支付」（幂等：重复回调返回 success 不重复处理）。
+
+### 越权支付已修复（回归用例）
+
+> V2 之前 `POST /api/order/{id}/pay` 与 `/api/order/pay-by-order-no` 是 permitAll，
+> 任意登录用户都能把别人的订单改成已支付。现在这两个接口已删除：
+
+```bash
+curl -s -X POST "http://localhost:8080/api/order/pay-by-order-no?orderNo=<任意订单号>" -H "Authorization: Bearer %TOKEN%"
+```
+
+应返回 404（网关无此路由）；直连订单服务 `:8083` 也只会命中 Security 的 authenticated 规则。
+支付状态只能由支付服务在 HMAC 验签通过后，走 `POST /internal/order/pay-by-order-no + X-Internal-Token` 修改。
 
 ---
 
