@@ -13,18 +13,23 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * 本地消息表投递器。
  *
  * 秒杀请求只负责把消息写进 t_seckill_outbox（与 Redis 扣减同一个请求内完成），
- * 这里每 200ms 捞一批 PENDING 投递到 RocketMQ：
- *  - 投递成功 → status=1；
- *  - 投递失败 → retry_count+1，下一轮继续投；
- *  - 超过 max-retry → status=2，并回补 Redis 库存 + 清除该用户的限购/已购标记（幂等补偿）。
+ * 这里每 200ms 跑一轮「抢占 + 租约」的投递：
+ *  1. releaseExpired：把租约过期仍停在 status=3 的消息放回 status=0（持有者崩溃/卡死兜底）；
+ *  2. claimPending：在数据库层原子地把一批 status=0 抢成 status=3 并写上本实例 ID 与租约，
+ *     并发实例只会有一个抢到同一行，因此不会重复投递；
+ *  3. findClaimed：只查 status=3 且 claimed_by=本实例 的消息；
+ *  4. 逐条 syncSend：
+ *     - 成功 → status=1，清空 claimed_by/lease_until；
+ *     - 失败 → retry_count+1，未到 max-retry 放回 status=0 下一轮重试；
+ *              达到上限 → status=2，并回补 Redis 库存 + 清除该用户的限购/已购标记（幂等补偿）。
  *
- * 这样既把请求线程从「等 MQ 回执」里解放出来，也补上了原来
- * 「Redis 扣了库存但消息发不出去、既没订单也不回补」的一致性缺口。
+ * 互斥完全由数据库的行锁和租约保证，没有任何 JVM 内 synchronized —— 那种锁跨实例无效。
  */
 @Slf4j
 @Component
@@ -40,6 +45,12 @@ public class SeckillOutboxPublisher {
     private final RocketMQTemplate rocketMQTemplate;
     private final StringRedisTemplate redisTemplate;
 
+    /**
+     * 本实例标识：进程启动时生成一次，用于抢占时标记归属。
+     * 实例重启后 ID 变化，旧 ID 占用的消息会在租约到期后被 releaseExpired 回收。
+     */
+    private final String instanceId = UUID.randomUUID().toString();
+
     @Value("${seckill.outbox.enabled:true}")
     private boolean enabled;
 
@@ -49,45 +60,78 @@ public class SeckillOutboxPublisher {
     @Value("${seckill.outbox.max-retry:10}")
     private int maxRetry;
 
+    /** 租约时长（秒）：应大于一批消息的正常投递耗时，否则会被其他实例提前回收造成重复投递 */
+    @Value("${seckill.outbox.lease-seconds:30}")
+    private int leaseSeconds;
+
     @Scheduled(fixedDelayString = "${seckill.outbox.delay-ms:200}")
     public void publishPending() {
         if (!enabled) {
             return;
         }
-        List<SeckillOutbox> batch = outboxMapper.findPending(batchSize);
+        // 1. 先回收租约过期的消息，避免旧实例崩溃后消息永久卡在「投递中」
+        int released = outboxMapper.releaseExpired();
+        // 2. 数据库层原子抢占：并发实例只可能有一个把同一行从 0 改成 3
+        int claimed = outboxMapper.claimPending(instanceId, batchSize, leaseSeconds);
+        // 3. 只处理挂在本实例名下的消息
+        List<SeckillOutbox> batch = outboxMapper.findClaimed(instanceId);
         if (batch.isEmpty()) {
+            // 空闲轮次每 200ms 一次，用 debug 避免刷屏；有过抢占则说明下面会打 info
+            log.debug("[outbox] instanceId={} released={} claimed={} 本轮无待投递消息",
+                    instanceId, released, claimed);
             return;
         }
         int sent = 0;
         int failed = 0;
         for (SeckillOutbox msg : batch) {
-            try {
-                rocketMQTemplate.syncSend(TOPIC, MessageBuilder.withPayload(msg.getPayload()).build());
-                msg.setStatus(SeckillOutbox.SENT);
-                msg.setUpdatedAt(LocalDateTime.now());
-                outboxMapper.updateById(msg);
+            if (send(msg)) {
                 sent++;
-            } catch (Exception e) {
+            } else {
                 failed++;
-                handleFailure(msg, e);
             }
         }
-        log.info("[outbox] 本轮投递 {} 条, 成功 {}, 失败 {}", batch.size(), sent, failed);
+        log.info("[outbox] instanceId={} released={} claimed={} batch={} sent={} failed={}",
+                instanceId, released, claimed, batch.size(), sent, failed);
+    }
+
+    /** @return true=投递成功 */
+    private boolean send(SeckillOutbox msg) {
+        try {
+            rocketMQTemplate.syncSend(TOPIC, MessageBuilder.withPayload(msg.getPayload()).build());
+            msg.setStatus(SeckillOutbox.SENT);
+            releaseClaim(msg);
+            msg.setUpdatedAt(LocalDateTime.now());
+            outboxMapper.updateById(msg);
+            return true;
+        } catch (Exception e) {
+            handleFailure(msg, e);
+            return false;
+        }
     }
 
     private void handleFailure(SeckillOutbox msg, Exception e) {
         int retry = (msg.getRetryCount() == null ? 0 : msg.getRetryCount()) + 1;
         msg.setRetryCount(retry);
         msg.setUpdatedAt(LocalDateTime.now());
+        releaseClaim(msg);
         if (retry >= maxRetry) {
             msg.setStatus(SeckillOutbox.FAILED);
             outboxMapper.updateById(msg);
             compensate(msg);
-            log.error("[outbox] 投递失败已达上限, 已回补库存: id={}, user={}", msg.getId(), msg.getUserId(), e);
+            log.error("[outbox] instanceId={} 投递失败已达上限({}), 已回补库存: id={}, user={}",
+                    instanceId, maxRetry, msg.getId(), msg.getUserId(), e);
         } else {
+            msg.setStatus(SeckillOutbox.PENDING);
             outboxMapper.updateById(msg);
-            log.warn("[outbox] 投递失败, 第 {} 次重试: id={}", retry, msg.getId());
+            log.warn("[outbox] instanceId={} 投递失败, 第 {}/{} 次重试: id={}",
+                    instanceId, retry, maxRetry, msg.getId(), e);
         }
+    }
+
+    /** 交还占用：清空 claimed_by / lease_until，把行释放给其他实例或下一轮 */
+    private void releaseClaim(SeckillOutbox msg) {
+        msg.setClaimedBy(null);
+        msg.setLeaseUntil(null);
     }
 
     /** 回补：Redis 库存 +1，并清掉该用户的已购/限购标记，允许他重新抢 */
