@@ -1,0 +1,282 @@
+package com.ecommerce.payment.service;
+
+import com.ecommerce.common.BusinessException;
+import com.ecommerce.common.Result;
+import com.ecommerce.payment.config.PayConfig;
+import com.ecommerce.payment.dto.OrderPayInfoDTO;
+import com.ecommerce.payment.dto.PayRequest;
+import com.ecommerce.payment.dto.PayResponse;
+import com.ecommerce.payment.entity.PayRecord;
+import com.ecommerce.payment.feign.OrderFeignClient;
+import com.ecommerce.payment.mapper.PayRecordMapper;
+import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * PaymentService 单元测试（纯 Mockito，不加载 Spring 上下文）。
+ *
+ * <p>覆盖两类核心逻辑：
+ * <ul>
+ *   <li>createPay：订单归属 / 状态 / 金额校验，以及正常创建时的模拟支付表单与流水落库；</li>
+ *   <li>handleNotify：HMAC-SHA256 验签、按 trade_no 幂等、条件更新后通知订单服务。</li>
+ * </ul>
+ */
+@ExtendWith(MockitoExtension.class)
+class PaymentServiceTest {
+
+    /** 测试专用 mockSecret，需与 payConfig 打桩返回值一致 */
+    private static final String MOCK_SECRET = "unit-test-mock-secret";
+    private static final String TRADE_SUCCESS = "TRADE_SUCCESS";
+    private static final String NOTIFY_URL = "http://localhost/api/payment/notify";
+    private static final Long USER_ID = 1L;
+
+    @Mock
+    private PayConfig payConfig;
+
+    @Mock
+    private PayRecordMapper payRecordMapper;
+
+    @Mock
+    private OrderFeignClient orderFeignClient;
+
+    @Mock
+    private RocketMQTemplate rocketMQTemplate;
+
+    @InjectMocks
+    private PaymentService paymentService;
+
+    @BeforeEach
+    void setUp() {
+        // createPay 先检查 mock 模式；handleNotify 验签需要 mockSecret；表单 action 用 notifyUrl。
+        // 不同用例使用到的配置项不同，统一用 lenient 避免严格打桩校验报多余打桩。
+        lenient().when(payConfig.isMockMode()).thenReturn(true);
+        lenient().when(payConfig.getMockSecret()).thenReturn(MOCK_SECRET);
+        lenient().when(payConfig.getNotifyUrl()).thenReturn(NOTIFY_URL);
+    }
+
+    // ------------------------------------------------------------------ createPay
+
+    @Test
+    @DisplayName("金额与订单不一致：抛 400，且不写入支付流水")
+    void createPayShouldRejectAmountMismatch() {
+        PayRequest request = payRequest("O100", "0.01");
+        when(orderFeignClient.getByOrderNo("O100"))
+                .thenReturn(Result.success(order("O100", USER_ID, "100.00", 0)));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.createPay(request, USER_ID));
+
+        assertThat(ex.getCode()).isEqualTo(400);
+        assertThat(ex.getMessage()).isEqualTo("支付金额与订单金额不一致");
+        verify(payRecordMapper, never()).insert(any(PayRecord.class));
+    }
+
+    @Test
+    @DisplayName("订单属于他人：抛 403，且不写入支付流水")
+    void createPayShouldRejectOtherUsersOrder() {
+        PayRequest request = payRequest("O100", "100.00");
+        when(orderFeignClient.getByOrderNo("O100"))
+                .thenReturn(Result.success(order("O100", 2L, "100.00", 0)));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.createPay(request, USER_ID));
+
+        assertThat(ex.getCode()).isEqualTo(403);
+        assertThat(ex.getMessage()).isEqualTo("无权支付该订单");
+        verify(payRecordMapper, never()).insert(any(PayRecord.class));
+    }
+
+    @Test
+    @DisplayName("订单已支付：抛 400，且不写入支付流水")
+    void createPayShouldRejectAlreadyPaidOrder() {
+        PayRequest request = payRequest("O100", "100.00");
+        when(orderFeignClient.getByOrderNo("O100"))
+                .thenReturn(Result.success(order("O100", USER_ID, "100.00", 1)));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.createPay(request, USER_ID));
+
+        assertThat(ex.getCode()).isEqualTo(400);
+        assertThat(ex.getMessage()).isEqualTo("订单状态不允许支付");
+        verify(payRecordMapper, never()).insert(any(PayRecord.class));
+    }
+
+    @Test
+    @DisplayName("订单不存在：Feign 返回错误码 / data 为 null 时抛 400")
+    void createPayShouldRejectMissingOrder() {
+        PayRequest request = payRequest("O404", "100.00");
+        when(orderFeignClient.getByOrderNo("O404"))
+                .thenReturn(Result.error(400, "订单不存在"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.createPay(request, USER_ID));
+
+        assertThat(ex.getCode()).isEqualTo(400);
+        assertThat(ex.getMessage()).isEqualTo("订单不存在");
+        verify(payRecordMapper, never()).insert(any(PayRecord.class));
+    }
+
+    @Test
+    @DisplayName("订单服务异常：Feign 抛异常时转 503")
+    void createPayShouldRejectWhenOrderServiceUnavailable() {
+        PayRequest request = payRequest("O100", "100.00");
+        when(orderFeignClient.getByOrderNo("O100"))
+                .thenThrow(new RuntimeException("service-order 不可用"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.createPay(request, USER_ID));
+
+        assertThat(ex.getCode()).isEqualTo(503);
+        verify(payRecordMapper, never()).insert(any(PayRecord.class));
+    }
+
+    @Test
+    @DisplayName("正常创建：返回模拟支付表单，并按订单金额落库一条待支付流水")
+    void createPayShouldCreateMockPayFormAndPersistRecord() {
+        PayRequest request = payRequest("O100", "100.00");
+        when(orderFeignClient.getByOrderNo("O100"))
+                .thenReturn(Result.success(order("O100", USER_ID, "100.00", 0)));
+        when(payRecordMapper.insert(any(PayRecord.class))).thenReturn(1);
+
+        PayResponse response = paymentService.createPay(request, USER_ID);
+
+        assertThat(response.getPayNo()).isNotBlank();
+        assertThat(response.getOrderNo()).isEqualTo("O100");
+        assertThat(response.getAmount()).isEqualTo("100.00");
+        assertThat(response.getPayForm())
+                .contains("TRADE_SUCCESS", "sign", "out_trade_no", "total_amount");
+        assertThat(response.getQrCode()).isNotBlank();
+
+        ArgumentCaptor<PayRecord> captor = ArgumentCaptor.forClass(PayRecord.class);
+        verify(payRecordMapper).insert(captor.capture());
+        PayRecord saved = captor.getValue();
+        assertThat(saved.getPayNo()).isEqualTo(response.getPayNo());
+        assertThat(saved.getOrderNo()).isEqualTo("O100");
+        assertThat(saved.getUserId()).isEqualTo(USER_ID);
+        assertThat(saved.getPayAmount()).isEqualTo(new BigDecimal("100.00"));
+        assertThat(saved.getPayChannel()).isEqualTo(1);
+        assertThat(saved.getStatus()).isZero();
+    }
+
+    // --------------------------------------------------------------- handleNotify
+
+    @Test
+    @DisplayName("验签失败：返回 failure，且不查询 / 更新支付记录")
+    void handleNotifyShouldReturnFailureOnInvalidSign() {
+        Map<String, String> params = new HashMap<>();
+        params.put("out_trade_no", "P1");
+        params.put("trade_no", "T1");
+        params.put("trade_status", TRADE_SUCCESS);
+        params.put("total_amount", "100.00");
+        params.put("sign", "deadbeef");
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("failure");
+
+        verify(payRecordMapper, never()).markPaid(anyString(), anyString());
+        verify(payRecordMapper, never()).findByPayNo(anyString());
+    }
+
+    @Test
+    @DisplayName("验签成功：条件更新为已支付并通知订单服务")
+    void handleNotifyShouldMarkPaidAndNotifyOrderOnValidSign() {
+        Map<String, String> params = signedNotifyParams("P1", "T1", "100.00");
+
+        when(payRecordMapper.findByTradeNo("T1")).thenReturn(null);
+        when(payRecordMapper.findByPayNo("P1")).thenReturn(payRecord("P1", "O100", 0));
+        when(payRecordMapper.markPaid("P1", "T1")).thenReturn(1);
+        when(orderFeignClient.payByOrderNo("O100")).thenReturn(Result.<Void>success());
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("success");
+
+        verify(payRecordMapper).markPaid("P1", "T1");
+        verify(orderFeignClient).payByOrderNo("O100");
+    }
+
+    @Test
+    @DisplayName("幂等：同一 trade_no 已处理过时直接返回 success，不重复更新")
+    void handleNotifyShouldBeIdempotentWhenTradeNoAlreadyProcessed() {
+        Map<String, String> params = signedNotifyParams("P1", "T1", "100.00");
+        when(payRecordMapper.findByTradeNo("T1")).thenReturn(payRecord("P1", "O100", 1));
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("success");
+
+        verify(payRecordMapper, never()).markPaid(anyString(), anyString());
+        verify(payRecordMapper, never()).findByPayNo(anyString());
+    }
+
+    // -------------------------------------------------------------------- helpers
+
+    private static PayRequest payRequest(String orderNo, String amount) {
+        PayRequest request = new PayRequest();
+        request.setOrderNo(orderNo);
+        request.setAmount(new BigDecimal(amount));
+        request.setChannel(1);
+        return request;
+    }
+
+    private static OrderPayInfoDTO order(String orderNo, Long userId, String payAmount, Integer status) {
+        OrderPayInfoDTO dto = new OrderPayInfoDTO();
+        dto.setOrderNo(orderNo);
+        dto.setUserId(userId);
+        dto.setPayAmount(new BigDecimal(payAmount));
+        dto.setStatus(status);
+        return dto;
+    }
+
+    /** 注意：status 必须显式 setStatus(0)，handleNotify 中 record.getStatus() != 0 会拆箱 */
+    private static PayRecord payRecord(String payNo, String orderNo, Integer status) {
+        PayRecord record = new PayRecord();
+        record.setPayNo(payNo);
+        record.setOrderNo(orderNo);
+        record.setUserId(USER_ID);
+        record.setPayAmount(new BigDecimal("100.00"));
+        record.setPayChannel(1);
+        record.setStatus(status);
+        return record;
+    }
+
+    /** 按 PaymentService 的算法（secret + payNo|tradeNo|tradeStatus|totalAmount，小写 hex）生成合法回调参数 */
+    private static Map<String, String> signedNotifyParams(String payNo, String tradeNo, String totalAmount) {
+        Map<String, String> params = new HashMap<>();
+        params.put("out_trade_no", payNo);
+        params.put("trade_no", tradeNo);
+        params.put("trade_status", TRADE_SUCCESS);
+        params.put("total_amount", totalAmount);
+        params.put("sign", hmacSha256Hex(payNo + "|" + tradeNo + "|" + TRADE_SUCCESS + "|" + totalAmount));
+        return params;
+    }
+
+    private static String hmacSha256Hex(String data) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(MOCK_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("测试侧 HMAC-SHA256 计算失败", e);
+        }
+    }
+}
