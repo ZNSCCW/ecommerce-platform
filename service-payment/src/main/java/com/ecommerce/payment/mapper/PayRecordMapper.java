@@ -29,4 +29,9 @@ public interface PayRecordMapper extends BaseMapper<PayRecord> {
             "pay_time = NOW(), notify_time = NOW(), updated_at = NOW() " +
             "WHERE pay_no = #{payNo} AND status = 0 AND deleted = 0")
     int markPaid(@Param("payNo") String payNo, @Param("tradeNo") String tradeNo);
+
+    /** 退款：1→3，条件更新保证并发只成功一次 */
+    @Update("UPDATE t_pay_record SET status = 3, notify_time = NOW(), updated_at = NOW() " +
+            "WHERE pay_no = #{payNo} AND status = 1 AND deleted = 0")
+    int markRefunded(@Param("payNo") String payNo);
 }

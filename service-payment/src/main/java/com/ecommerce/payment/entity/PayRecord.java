@@ -16,6 +16,9 @@ public class PayRecord {
 
     private String orderNo;
 
+    /** 0-普通订单（db_order） 1-秒杀订单（db_seckill） */
+    private Integer orderSource;
+
     private Long userId;
 
     private BigDecimal payAmount;

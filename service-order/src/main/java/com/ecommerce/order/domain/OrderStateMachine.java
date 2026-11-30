@@ -18,10 +18,11 @@ public final class OrderStateMachine {
     public static final int SHIPPED = 2;
     public static final int COMPLETED = 3;
     public static final int CANCELED = 4;
+    public static final int REFUNDED = 5;
 
     private static final Map<Integer, Set<Integer>> TRANSITIONS = Map.of(
             PENDING, Set.of(PAID, CANCELED),
-            PAID, Set.of(SHIPPED),
+            PAID, Set.of(SHIPPED, REFUNDED),
             SHIPPED, Set.of(COMPLETED)
     );
 
@@ -30,7 +31,8 @@ public final class OrderStateMachine {
             PAID, "已支付",
             SHIPPED, "已发货",
             COMPLETED, "已完成",
-            CANCELED, "已取消"
+            CANCELED, "已取消",
+            REFUNDED, "已退款"
     );
 
     private OrderStateMachine() {

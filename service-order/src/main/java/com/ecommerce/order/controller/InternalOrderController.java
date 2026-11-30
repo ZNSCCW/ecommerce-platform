@@ -34,4 +34,11 @@ public class InternalOrderController {
     public Result<OrderPayInfoVO> getByOrderNo(@PathVariable("orderNo") String orderNo) {
         return Result.success(orderService.getPayInfo(orderNo));
     }
+
+    /** 退款：已支付未发货订单 → 已退款，并回补库存 */
+    @PostMapping("/refund-by-order-no")
+    public Result<Void> refundByOrderNo(@RequestParam("orderNo") String orderNo) {
+        orderService.refundByOrderNo(orderNo);
+        return Result.success();
+    }
 }

@@ -253,6 +253,17 @@ public class OrderService {
         return vo;
     }
 
+    /** 退款：已支付未发货订单 → 已退款，并回补库存 */
+    public void refundByOrderNo(String orderNo) {
+        if (!orderTxService.refund(orderNo)) {
+            return; // 已退款，幂等
+        }
+        Order order = orderMapper.findByOrderNo(orderNo);
+        if (order != null) {
+            restoreStockByOrder(order.getId());
+        }
+    }
+
     // ==================== 查询 ====================
 
     public OrderVO getOrderDetail(Long orderId, Long userId) {

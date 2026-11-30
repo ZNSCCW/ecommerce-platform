@@ -23,4 +23,8 @@ public interface OrderFeignClient {
     /** 支付前校验订单归属、金额与状态 */
     @GetMapping("/by-no/{orderNo}")
     Result<OrderPayInfoDTO> getByOrderNo(@PathVariable("orderNo") String orderNo);
+
+    /** 退款：已支付订单 → 已退款 */
+    @PostMapping("/refund-by-order-no")
+    Result<Void> refundByOrderNo(@RequestParam("orderNo") String orderNo);
 }

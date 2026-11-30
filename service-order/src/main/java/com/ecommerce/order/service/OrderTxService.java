@@ -85,4 +85,29 @@ public class OrderTxService {
             throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
         }
     }
+
+    /**
+     * 退款：已支付(1) → 已退款(5)。
+     *
+     * @return true=本次完成退款；false=已经是已退款（幂等）
+     */
+    @Transactional
+    public boolean refund(String orderNo) {
+        Order order = orderMapper.findByOrderNo(orderNo);
+        if (order == null) {
+            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
+        }
+        if (Integer.valueOf(OrderStateMachine.REFUNDED).equals(order.getStatus())) {
+            return false;
+        }
+        if (!OrderStateMachine.canTransit(order.getStatus(), OrderStateMachine.REFUNDED)) {
+            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
+        }
+        int updated = orderMapper.updateStatusWithLock(
+                order.getId(), order.getStatus(), OrderStateMachine.REFUNDED);
+        if (updated == 0) {
+            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
+        }
+        return true;
+    }
 }

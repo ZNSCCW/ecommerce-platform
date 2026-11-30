@@ -6,8 +6,10 @@ import com.ecommerce.payment.config.PayConfig;
 import com.ecommerce.payment.dto.OrderPayInfoDTO;
 import com.ecommerce.payment.dto.PayRequest;
 import com.ecommerce.payment.dto.PayResponse;
+import com.ecommerce.payment.dto.SeckillOrderPayInfoDTO;
 import com.ecommerce.payment.entity.PayRecord;
 import com.ecommerce.payment.feign.OrderFeignClient;
+import com.ecommerce.payment.feign.SeckillFeignClient;
 import com.ecommerce.payment.mapper.PayRecordMapper;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,6 +64,9 @@ class PaymentServiceTest {
 
     @Mock
     private OrderFeignClient orderFeignClient;
+
+    @Mock
+    private SeckillFeignClient seckillFeignClient;
 
     @Mock
     private RocketMQTemplate rocketMQTemplate;
@@ -131,6 +136,8 @@ class PaymentServiceTest {
         PayRequest request = payRequest("O404", "100.00");
         when(orderFeignClient.getByOrderNo("O404"))
                 .thenReturn(Result.error(400, "订单不存在"));
+        when(seckillFeignClient.getByOrderNo("O404"))
+                .thenReturn(Result.error(400, "订单不存在"));
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> paymentService.createPay(request, USER_ID));
@@ -146,6 +153,8 @@ class PaymentServiceTest {
         PayRequest request = payRequest("O100", "100.00");
         when(orderFeignClient.getByOrderNo("O100"))
                 .thenThrow(new RuntimeException("service-order 不可用"));
+        when(seckillFeignClient.getByOrderNo("O100"))
+                .thenReturn(Result.error(400, "订单不存在"));
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> paymentService.createPay(request, USER_ID));
@@ -228,6 +237,51 @@ class PaymentServiceTest {
         verify(payRecordMapper, never()).findByPayNo(anyString());
     }
 
+    @Test
+    @DisplayName("秒杀订单：普通订单查不到时路由到秒杀服务，并记录 order_source=1")
+    void createPayShouldRouteSeckillOrder() {
+        PayRequest request = payRequest("S100", "50.00");
+        when(orderFeignClient.getByOrderNo("S100")).thenReturn(Result.error(400, "订单不存在"));
+        when(seckillFeignClient.getByOrderNo("S100"))
+                .thenReturn(Result.success(seckillOrder("S100", USER_ID, "50.00", 0)));
+        when(payRecordMapper.insert(any(PayRecord.class))).thenReturn(1);
+
+        PayResponse response = paymentService.createPay(request, USER_ID);
+
+        assertThat(response.getOrderNo()).isEqualTo("S100");
+        assertThat(response.getAmount()).isEqualTo("50.00");
+        ArgumentCaptor<PayRecord> captor = ArgumentCaptor.forClass(PayRecord.class);
+        verify(payRecordMapper).insert(captor.capture());
+        assertThat(captor.getValue().getOrderSource()).isEqualTo(1);
+        assertThat(captor.getValue().getOrderNo()).isEqualTo("S100");
+    }
+
+    @Test
+    @DisplayName("退款：已支付流水调下游退款并条件更新为已退款")
+    void refundShouldCallSourceAndMarkRefunded() {
+        PayRecord record = payRecord("P1", "O100", 1);
+        when(payRecordMapper.findByOrderNo("O100")).thenReturn(record);
+        when(orderFeignClient.refundByOrderNo("O100")).thenReturn(Result.success());
+        when(payRecordMapper.markRefunded("P1")).thenReturn(1);
+
+        paymentService.refund("O100", "用户申请");
+
+        verify(orderFeignClient).refundByOrderNo("O100");
+        verify(payRecordMapper).markRefunded("P1");
+    }
+
+    @Test
+    @DisplayName("退款：未支付流水直接拒绝，不调下游")
+    void refundShouldRejectUnpaidRecord() {
+        when(payRecordMapper.findByOrderNo("O100")).thenReturn(payRecord("P1", "O100", 0));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.refund("O100", "x"));
+
+        assertThat(ex.getCode()).isEqualTo(400);
+        verify(orderFeignClient, never()).refundByOrderNo(anyString());
+    }
+
     // -------------------------------------------------------------------- helpers
 
     private static PayRequest payRequest(String orderNo, String amount) {
@@ -240,6 +294,16 @@ class PaymentServiceTest {
 
     private static OrderPayInfoDTO order(String orderNo, Long userId, String payAmount, Integer status) {
         OrderPayInfoDTO dto = new OrderPayInfoDTO();
+        dto.setOrderNo(orderNo);
+        dto.setUserId(userId);
+        dto.setPayAmount(new BigDecimal(payAmount));
+        dto.setStatus(status);
+        return dto;
+    }
+
+    private static SeckillOrderPayInfoDTO seckillOrder(String orderNo, Long userId,
+                                                       String payAmount, Integer status) {
+        SeckillOrderPayInfoDTO dto = new SeckillOrderPayInfoDTO();
         dto.setOrderNo(orderNo);
         dto.setUserId(userId);
         dto.setPayAmount(new BigDecimal(payAmount));
