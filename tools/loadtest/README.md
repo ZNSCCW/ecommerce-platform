@@ -75,7 +75,7 @@ python tools/loadtest/seckill_bench.py --scenario seckill --users 5000 --concurr
 | `summary.json` | 机读版，便于多次结果对比 |
 | `raw.csv` | 每条请求的耗时、结果与相对时间戳 `ts`，可画时间轴 |
 
-**有效性自检（三条都过，数字才能写进简历）**：
+**有效性自检（三条都过，数字才能对外引用）**：
 
 1. `4003 请勿重复下单` 为 0 —— 不为 0 说明有 token 被复用，压测设计有问题；
 2. `错误率 < 1%`，且报错集中在 `4004 库存已被抢光`（这是业务正确拒绝）；
@@ -132,10 +132,10 @@ python tools/loadtest/seckill_bench.py --scenario mixed --concurrency 200 --dura
 | 库存校验 `mismatch` 但没超卖 | MQ 消费慢，或 MQ 发送吞了异常 | 调大 `--verify-wait`，看 RocketMQ Dashboard 有无堆积 |
 | 商品详情全是 `2001 商品不存在` | 只跑了 init.sql，没灌测试商品 | 跑 `sql/seed-products.sql` |
 
-## 面试口径
+## 报数口径
 
 这套工具跑出来的数字可以直接说「实测」，因为报告里带了时间、并发、错误分布和超卖校验。
 如果某轮没跑成（环境没起、数据没备），**宁可不报数字**，也不要拿 `docs/benchmark.md` 里的
-“预期结果”当实测讲 —— 面试官追问一句“P99 多少、当时什么机型和并发”就穿帮了。
+把“预期结果”当实测讲，被追问 P99、机型和并发时很难自圆其说。
 
 

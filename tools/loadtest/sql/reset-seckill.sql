@@ -18,7 +18,7 @@ SET status     = 1,
 WHERE id = 1;
 
 -- limit_per_user 保持 1：真实秒杀语义就是一人一单，
--- 想用少量用户打高吞吐可以把它调大，但那就不是秒杀了，面试别拿来当数据。
+-- 想用少量用户打高吞吐可以把它调大，但那就不是秒杀场景，不要拿来当压测数据。
 UPDATE db_seckill.t_seckill_product
 SET seckill_stock  = @stock,
     limit_per_user = 1
