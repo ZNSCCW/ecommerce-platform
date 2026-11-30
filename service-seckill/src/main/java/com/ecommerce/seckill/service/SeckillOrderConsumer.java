@@ -2,44 +2,65 @@ package com.ecommerce.seckill.service;
 
 import cn.hutool.core.lang.Snowflake;
 import cn.hutool.core.util.IdUtil;
-import com.ecommerce.common.BusinessException;
 import com.ecommerce.common.Result;
 import com.ecommerce.seckill.entity.SeckillOrder;
-import com.ecommerce.seckill.entity.SeckillProduct;
 import com.ecommerce.seckill.feign.ProductFeignClient;
 import com.ecommerce.seckill.mapper.SeckillOrderMapper;
-import com.ecommerce.seckill.mapper.SeckillProductMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.apache.rocketmq.spring.core.RocketMQListener;
+import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 
 /**
- * RocketMQ 消费者 — 异步创建秒杀订单
+ * RocketMQ 消费者 — 异步创建秒杀订单并扣减真实库存。
  *
- * 消息格式: activityId:skuId:userId:seckillPrice
+ * <p>消息格式：{@code activityId:skuId:userId:seckillPrice}
+ *
+ * <p>关键设计：
+ * <ul>
+ *   <li>订单先落库（独立提交），再扣真实库存；{@code stock_deducted} 标记是否扣成功，
+ *       重复消费/重试据此跳过，不会重复扣；</li>
+ *   <li>真实库存扣减失败（返回 false，非异常）→ 立即取消订单并回补 Redis，消息 ack，
+ *       不再进 DLQ；</li>
+ *   <li>Feign 异常属于瞬时故障 → 抛出重试；重试耗尽后订单仍保留为 pending，
+ *       由 {@link SeckillOrderService#reconcile()} 兜底回补；</li>
+ *   <li>延迟取消消息发送失败不影响一致性，对账任务会处理超时单。</li>
+ * </ul>
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 @RocketMQMessageListener(
         topic = "seckill-order-topic",
-        consumerGroup = "seckill-order-consumer-group"
+        consumerGroup = "seckill-order-consumer-group",
+        maxReconsumeTimes = 3
 )
 public class SeckillOrderConsumer implements RocketMQListener<String> {
 
+    private static final Snowflake SNOWFLAKE = IdUtil.getSnowflake(1, 2);
+    /** RocketMQ 延迟等级 16 = 30 分钟 */
+    private static final int DELAY_LEVEL_30MIN = 16;
+    private static final long ORDER_EXPIRE_MINUTES = 30L;
+
     private final SeckillOrderMapper orderMapper;
-    private final SeckillProductMapper productMapper;
     private final ProductFeignClient productFeignClient;
+    private final SeckillOrderService seckillOrderService;
+    private final RocketMQTemplate rocketMQTemplate;
 
     @Override
-    @Transactional
     public void onMessage(String message) {
         String[] parts = message.split(":");
+        if (parts.length != 4) {
+            log.error("非法秒杀消息，丢弃: {}", message);
+            return;
+        }
         Long activityId = Long.parseLong(parts[0]);
         Long skuId = Long.parseLong(parts[1]);
         Long userId = Long.parseLong(parts[2]);
@@ -47,44 +68,68 @@ public class SeckillOrderConsumer implements RocketMQListener<String> {
 
         log.info("收到秒杀订单消息: activityId={}, skuId={}, userId={}", activityId, skuId, userId);
 
+        SeckillOrder order = orderMapper.findByUserAndActivity(userId, activityId);
+        if (order == null) {
+            order = createPending(activityId, skuId, userId, seckillPrice);
+        }
+        if (order == null) {
+            throw new RuntimeException("秒杀订单创建失败: userId=" + userId + ", activityId=" + activityId);
+        }
+        if (Integer.valueOf(1).equals(order.getStockDeducted())) {
+            log.info("秒杀订单已处理过，跳过: orderNo={}", order.getOrderNo());
+            return;
+        }
+        if (!Integer.valueOf(SeckillOrder.PENDING).equals(order.getStatus())) {
+            log.info("秒杀订单状态已变更，跳过: orderNo={}, status={}", order.getOrderNo(), order.getStatus());
+            return;
+        }
+
+        boolean deducted;
         try {
-            // 0. 幂等检查：同一用户对同一活动已下过单则跳过
-            int existingOrders = orderMapper.countByUserAndActivity(userId, activityId);
-            if (existingOrders > 0) {
-                log.warn("重复消息已忽略: userId={}, activityId={}", userId, activityId);
-                return;
-            }
-
-            // 1. 调用商品服务扣减真实库存（Feign 调用放事务外）
-            //    由于 RocketMQ 消费者的事务边界特殊，这里先更新本地 DB
-            //    Feign 调用的异常会导致事务回滚 + MQ 重试
-
-            // 2. 创建秒杀订单
-            Snowflake snowflake = IdUtil.getSnowflake(1, 2);
-            SeckillOrder order = new SeckillOrder();
-            order.setOrderNo(String.valueOf(snowflake.nextId()));
-            order.setUserId(userId);
-            order.setActivityId(activityId);
-            order.setSkuId(skuId);
-            order.setSeckillPrice(seckillPrice);
-            order.setQuantity(1);
-            order.setStatus(0);
-            orderMapper.insert(order);
-
-            // 3. 调用商品服务扣减真实库存
             Result<Boolean> result = productFeignClient.deductStock(skuId, 1);
-            if (result == null || !Boolean.TRUE.equals(result.getData())) {
-                log.error("秒杀订单扣减真实库存失败: skuId={}", skuId);
-                throw new BusinessException(500, "扣减真实库存失败: skuId=" + skuId);
-            }
-
-            log.info("秒杀订单创建成功: orderNo={}, userId={}", order.getOrderNo(), userId);
-        } catch (BusinessException e) {
-            log.error("秒杀订单创建业务失败: {}", e.getMessage());
-            throw new RuntimeException(e.getMessage()); // MQ 重试
+            deducted = result != null && Boolean.TRUE.equals(result.getData());
         } catch (Exception e) {
-            log.error("秒杀订单创建异常: message={}", message, e);
-            throw new RuntimeException("秒杀订单创建失败", e);
+            // 瞬时故障：保留 pending 订单等 MQ 重试；重试耗尽后由对账任务补偿
+            log.error("扣减真实库存异常，等待重试: orderNo={}", order.getOrderNo(), e);
+            throw new RuntimeException("扣减真实库存异常: orderNo=" + order.getOrderNo(), e);
+        }
+
+        if (!deducted) {
+            // 永久失败（库存不足/商品下架）：取消订单 + 回补 Redis，消息 ack，避免进 DLQ
+            seckillOrderService.cancelAfterStockDeductFailed(order.getOrderNo());
+            return;
+        }
+
+        orderMapper.markStockDeducted(order.getId());
+        try {
+            rocketMQTemplate.syncSend("seckill-cancel-topic",
+                    MessageBuilder.withPayload(order.getOrderNo()).build(),
+                    3_000, DELAY_LEVEL_30MIN);
+        } catch (Exception e) {
+            // 消息没发出去也没关系：expire_time 已落库，对账任务会取消超时单
+            log.error("发送秒杀超时取消消息失败，等待对账兜底: orderNo={}", order.getOrderNo(), e);
+        }
+        log.info("秒杀订单创建成功: orderNo={}, userId={}", order.getOrderNo(), userId);
+    }
+
+    private SeckillOrder createPending(Long activityId, Long skuId, Long userId, BigDecimal price) {
+        SeckillOrder order = new SeckillOrder();
+        order.setOrderNo(String.valueOf(SNOWFLAKE.nextId()));
+        order.setUserId(userId);
+        order.setActivityId(activityId);
+        order.setSkuId(skuId);
+        order.setSeckillPrice(price);
+        order.setQuantity(1);
+        order.setStatus(SeckillOrder.PENDING);
+        order.setStockDeducted(0);
+        order.setExpireTime(LocalDateTime.now().plusMinutes(ORDER_EXPIRE_MINUTES));
+        try {
+            orderMapper.insert(order);
+            return order;
+        } catch (DuplicateKeyException e) {
+            // 并发/重复消息：另一条已插入，复用已有订单
+            log.info("秒杀订单已存在，复用: userId={}, activityId={}", userId, activityId);
+            return orderMapper.findByUserAndActivity(userId, activityId);
         }
     }
 }

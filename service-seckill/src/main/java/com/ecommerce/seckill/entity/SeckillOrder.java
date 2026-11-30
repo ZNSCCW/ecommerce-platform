@@ -7,11 +7,20 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 /**
- * 秒杀订单表（秒杀成功生成的订单）
+ * 秒杀订单表（秒杀成功生成的订单）。
+ *
+ * <p>与普通订单分表存放：秒杀单的价格、库存来源都与普通单不同，
+ * 支付服务通过 {@code order_source=1} 路由到秒杀服务。
  */
 @Data
 @TableName("t_seckill_order")
 public class SeckillOrder {
+
+    public static final int PENDING = 0;
+    public static final int PAID = 1;
+    public static final int CANCELED = 2;
+    public static final int REFUNDED = 3;
+
     @TableId(type = IdType.AUTO)
     private Long id;
 
@@ -27,8 +36,19 @@ public class SeckillOrder {
 
     private Integer quantity;
 
-    /** 0-待支付 1-已支付 2-已取消 */
+    /** 0-待支付 1-已支付 2-已取消 3-已退款 */
     private Integer status;
+
+    /** 真实 SKU 库存是否已扣减：0-未扣 1-已扣；用于消费重试与失败补偿 */
+    private Integer stockDeducted;
+
+    private LocalDateTime payTime;
+
+    private LocalDateTime cancelTime;
+
+    private String cancelReason;
+
+    private LocalDateTime expireTime;
 
     @TableLogic
     private Integer deleted;

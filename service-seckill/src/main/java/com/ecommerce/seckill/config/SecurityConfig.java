@@ -1,5 +1,7 @@
 package com.ecommerce.seckill.config;
 
+import com.ecommerce.common.security.InternalApiKeyFilter;
+import com.ecommerce.common.security.InternalApiProperties;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -18,6 +20,7 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 public class SecurityConfig {
 
     private final RedisTemplate<String, Object> redisTemplate;
+    private final InternalApiProperties internalApiProperties;
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -25,10 +28,14 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
+                        // 支付服务回写秒杀单状态，必须带内部密钥
+                        .requestMatchers("/internal/**").hasRole(InternalApiKeyFilter.ROLE)
                         .requestMatchers("/api/seckill/activities/**").permitAll()
                         .requestMatchers("/api/seckill/stock/**").permitAll()
                         .anyRequest().authenticated()
                 )
+                .addFilterBefore(new InternalApiKeyFilter(internalApiProperties),
+                        UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(new JwtAuthFilter(redisTemplate), UsernamePasswordAuthenticationFilter.class);
 
         return http.build();

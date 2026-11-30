@@ -16,4 +16,8 @@ public interface ProductFeignClient {
     @PutMapping("/internal/sku/stock/deduct")
     Result<Boolean> deductStock(@RequestParam("skuId") Long skuId,
                                  @RequestParam("quantity") Integer quantity);
+
+    @PutMapping("/internal/sku/stock/restore")
+    Result<Boolean> restoreStock(@RequestParam("skuId") Long skuId,
+                                  @RequestParam("quantity") Integer quantity);
 }
