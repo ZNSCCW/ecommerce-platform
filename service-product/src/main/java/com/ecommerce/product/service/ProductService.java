@@ -46,26 +46,31 @@ public class ProductService {
     }
 
     public SpuVO getSpuDetail(Long spuId) {
-        // 先查缓存
-        SpuVO cached = cacheService.getSpuCache(spuId);
-        if (cached != null) {
-            return cached;
+        // 先查缓存（区分命中、空值命中、未命中）
+        ProductCacheService.CacheResult cached = cacheService.lookupSpuCache(spuId);
+        if (cached.isNullHit()) {
+            throw new BusinessException(ResultCode.PRODUCT_NOT_FOUND);
+        }
+        if (cached.isHit()) {
+            return cached.value();
         }
 
-        // 缓存未命中 → 走分布式锁防止击穿
-        SpuVO locked = cacheService.loadWithLock(spuId);
-        if (locked != null) {
-            return locked;
+        // 缓存未命中 → 走分布式锁 + 双重检测防止击穿
+        ProductCacheService.CacheResult locked = cacheService.loadWithLock(spuId);
+        if (locked.isNullHit()) {
+            throw new BusinessException(ResultCode.PRODUCT_NOT_FOUND);
+        }
+        if (locked.isHit()) {
+            return locked.value();
         }
 
-        // 双重检测后仍未命中（如空值缓存），查数据库
+        // 仅在自旋等锁超时或被中断时降级直查数据库
         Spu spu = spuMapper.selectById(spuId);
         if (spu == null) {
-            // 空值缓存防穿透
             cacheService.setNullCache(spuId);
             throw new BusinessException(ResultCode.PRODUCT_NOT_FOUND);
         }
-        if (spu.getStatus() == 0) {
+        if (Integer.valueOf(0).equals(spu.getStatus())) {
             throw new BusinessException(ResultCode.PRODUCT_SOLD_OUT);
         }
 
@@ -86,9 +91,11 @@ public class ProductService {
         spuMapper.updateById(spu);
         // 更新后清除缓存
         cacheService.evictSpuCache(spu.getId());
-        // 同步 ES（如果已上架）
-        if (spu.getStatus() != null && spu.getStatus() == 1) {
+        // 同步 ES：上架更新索引，下架移除索引
+        if (Integer.valueOf(1).equals(spu.getStatus())) {
             searchService.syncToEs(spu.getId());
+        } else if (Integer.valueOf(0).equals(spu.getStatus())) {
+            searchService.deleteFromEs(spu.getId());
         }
     }
 

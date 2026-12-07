@@ -29,6 +29,7 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -47,6 +48,7 @@ public class SearchService {
     private final ObjectMapper objectMapper;
 
     private static final String INDEX_NAME = "product";
+    private static final DateTimeFormatter ES_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     /**
      * 创建 ES 索引
@@ -123,8 +125,8 @@ public class SearchService {
             doc.put("minPrice", minPrice);
             doc.put("totalStock", totalStock);
             doc.put("status", spu.getStatus());
-            doc.put("createdAt", spu.getCreatedAt() != null ?
-                    spu.getCreatedAt().toString().replace("T", " ") : null);
+            doc.put("createdAt", spu.getCreatedAt() != null
+                    ? spu.getCreatedAt().format(ES_DATE_FORMAT) : null);
 
             IndexRequest indexRequest = new IndexRequest(INDEX_NAME)
                     .id(String.valueOf(spuId))

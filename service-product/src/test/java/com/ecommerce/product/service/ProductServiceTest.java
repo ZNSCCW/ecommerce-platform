@@ -1,5 +1,8 @@
 package com.ecommerce.product.service;
 
+import com.ecommerce.common.BusinessException;
+import com.ecommerce.common.ResultCode;
+import com.ecommerce.product.dto.SpuVO;
 import com.ecommerce.product.mapper.CategoryMapper;
 import com.ecommerce.product.mapper.SkuMapper;
 import com.ecommerce.product.mapper.SpuMapper;
@@ -10,6 +13,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -82,5 +86,41 @@ class ProductServiceTest {
 
         verify(skuMapper, never()).findSpuIdById(any());
         verifyNoInteractions(cacheService);
+    }
+
+    @Test
+    void getSpuDetailShouldThrowNotFoundWithoutLockOrDbWhenNullCacheHit() {
+        when(cacheService.lookupSpuCache(999L)).thenReturn(ProductCacheService.CacheResult.nullHit());
+
+        assertThatThrownBy(() -> productService.getSpuDetail(999L))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(ResultCode.PRODUCT_NOT_FOUND.getCode()));
+
+        verify(cacheService, never()).loadWithLock(any());
+        verifyNoInteractions(spuMapper);
+    }
+
+    @Test
+    void getSpuDetailShouldNotHitDbAgainWhenLoadWithLockReturnsNullHit() {
+        when(cacheService.lookupSpuCache(999L)).thenReturn(ProductCacheService.CacheResult.miss());
+        when(cacheService.loadWithLock(999L)).thenReturn(ProductCacheService.CacheResult.nullHit());
+
+        assertThatThrownBy(() -> productService.getSpuDetail(999L))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(ResultCode.PRODUCT_NOT_FOUND.getCode()));
+
+        verifyNoInteractions(spuMapper);
+    }
+
+    @Test
+    void getSpuDetailShouldReturnCachedValueDirectlyOnHit() {
+        SpuVO vo = new SpuVO();
+        vo.setId(1L);
+        when(cacheService.lookupSpuCache(1L)).thenReturn(ProductCacheService.CacheResult.hit(vo));
+
+        assertThat(productService.getSpuDetail(1L)).isSameAs(vo);
+
+        verify(cacheService, never()).loadWithLock(any());
+        verifyNoInteractions(spuMapper);
     }
 }

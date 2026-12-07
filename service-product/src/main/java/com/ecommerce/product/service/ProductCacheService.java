@@ -2,6 +2,8 @@ package com.ecommerce.product.service;
 
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.json.JSONUtil;
+import com.ecommerce.common.BusinessException;
+import com.ecommerce.common.ResultCode;
 import com.ecommerce.product.dto.SpuVO;
 import com.ecommerce.product.entity.Spu;
 import org.redisson.api.RLock;
@@ -17,6 +19,36 @@ import java.util.concurrent.TimeUnit;
  */
 @Service
 public class ProductCacheService {
+
+    /**
+     * 缓存查询三态结果：必须显式区分「命中空值缓存」与「缓存未命中」，
+     * 否则命中空值标记返回 Java null 会继续加分布式锁并回源查库，防穿透失效。
+     */
+    public record CacheResult(boolean nullMarker, SpuVO value) {
+        public static CacheResult hit(SpuVO value) {
+            return new CacheResult(false, value);
+        }
+
+        public static CacheResult nullHit() {
+            return new CacheResult(true, null);
+        }
+
+        public static CacheResult miss() {
+            return new CacheResult(false, null);
+        }
+
+        public boolean isHit() {
+            return !nullMarker && value != null;
+        }
+
+        public boolean isNullHit() {
+            return nullMarker;
+        }
+
+        public boolean isMiss() {
+            return !nullMarker && value == null;
+        }
+    }
 
     private final RedisTemplate<String, Object> redisTemplate;
     private final RedissonClient redissonClient;
@@ -37,39 +69,45 @@ public class ProductCacheService {
     private static final long CACHE_TTL_BASE = 3600; // 1小时
 
     /**
-     * 从缓存获取 SPU 详情
+     * 从缓存查询 SPU 详情（区分命中 / 空值命中 / 未命中）
      */
-    public SpuVO getSpuCache(Long spuId) {
+    public CacheResult lookupSpuCache(Long spuId) {
         String key = CACHE_PREFIX + spuId;
         Object val = redisTemplate.opsForValue().get(key);
-        if (val != null) {
-            // 空值标记（防穿透）
-            if ("null".equals(val)) {
-                return null;
-            }
-            // 类型安全转换，防止其他模块写入非 SpuVO 数据导致 ClassCastException
-            if (val instanceof SpuVO) {
-                return (SpuVO) val;
-            }
-            // Jackson2JsonRedisSerializer<Object> 反序列化不带类型信息：
-            // 写进去是 JSON，读出来可能是 String 或 LinkedHashMap。
-            // 之前这里直接 delete 掉，导致缓存永远不命中、每个请求都走分布式锁+查库。
-            try {
-                if (val instanceof String str) {
-                    return JSONUtil.toBean(str, SpuVO.class);
-                }
-                if (val instanceof java.util.Map<?, ?> map) {
-                    return BeanUtil.toBean(map, SpuVO.class);
-                }
-            } catch (Exception e) {
-                redisTemplate.delete(key);
-                return null;
-            }
-            // 其他无法识别的脏数据 → 清除
-            redisTemplate.delete(key);
-            return null;
+        if (val == null) {
+            return CacheResult.miss();
         }
-        return null;
+        // 空值标记（防穿透）：直接返回 nullHit，不再加锁回源查库
+        if ("null".equals(val)) {
+            return CacheResult.nullHit();
+        }
+        // 类型安全转换，防止其他模块写入非 SpuVO 数据导致 ClassCastException
+        if (val instanceof SpuVO spuVO) {
+            return CacheResult.hit(spuVO);
+        }
+        // Jackson2JsonRedisSerializer<Object> 反序列化不带类型信息：
+        // 写进去是 JSON，读出来可能是 String 或 LinkedHashMap。
+        try {
+            if (val instanceof String str) {
+                return CacheResult.hit(JSONUtil.toBean(str, SpuVO.class));
+            }
+            if (val instanceof java.util.Map<?, ?> map) {
+                return CacheResult.hit(BeanUtil.toBean(map, SpuVO.class));
+            }
+        } catch (Exception e) {
+            redisTemplate.delete(key);
+            return CacheResult.miss();
+        }
+        // 其他无法识别的脏数据 → 清除
+        redisTemplate.delete(key);
+        return CacheResult.miss();
+    }
+
+    /**
+     * 兼容方法：直接返回缓存中的 SpuVO（空值或未命中返回 null）
+     */
+    public SpuVO getSpuCache(Long spuId) {
+        return lookupSpuCache(spuId).value();
     }
 
     /**
@@ -84,47 +122,53 @@ public class ProductCacheService {
 
     /**
      * 双重检测 + 分布式锁，防缓存击穿
-     * 调用方先 getSpuCache，未命中时调此方法
+     * 调用方先 lookupSpuCache，未命中时调此方法
      */
-    public SpuVO loadWithLock(Long spuId) {
+    public CacheResult loadWithLock(Long spuId) {
         String lockKey = LOCK_PREFIX + spuId;
         RLock lock = redissonClient.getLock(lockKey);
         try {
             // 尝试加锁，最多等待 3 秒，锁 10 秒自动释放
             if (lock.tryLock(3, 10, TimeUnit.SECONDS)) {
                 try {
-                    // 双重检测：拿到锁后再次检查缓存
-                    SpuVO cached = getSpuCache(spuId);
-                    if (cached != null) {
+                    // 双重检测：拿到锁后再次检查缓存（命中数据或命中空值都直接返回）
+                    CacheResult cached = lookupSpuCache(spuId);
+                    if (!cached.isMiss()) {
                         return cached;
                     }
-                    // 查数据库构建缓存（已走缓存查询，不会无限递归）
+                    // 查数据库构建缓存
                     Spu spu = productService.getSpuDetailInternal(spuId);
                     if (spu == null) {
                         setNullCache(spuId);
-                        return null;
+                        return CacheResult.nullHit();
+                    }
+                    // 下架商品不能写入正常缓存，防止穿透返回已下架商品
+                    if (Integer.valueOf(0).equals(spu.getStatus())) {
+                        throw new BusinessException(ResultCode.PRODUCT_SOLD_OUT);
                     }
                     SpuVO vo = productService.buildSpuVO(spu);
                     setSpuCache(spuId, vo);
-                    return vo;
+                    return CacheResult.hit(vo);
                 } finally {
-                    lock.unlock();
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
             } else {
                 // 没拿到锁 → 自旋等待（最多 5 次，每次 100ms）
                 for (int i = 0; i < 5; i++) {
                     Thread.sleep(100);
-                    SpuVO cached = getSpuCache(spuId);
-                    if (cached != null) {
+                    CacheResult cached = lookupSpuCache(spuId);
+                    if (!cached.isMiss()) {
                         return cached;
                     }
                 }
-                // 自旋超时后降级直接查 DB
-                return null;
+                // 自旋超时后降级由调用方直查 DB
+                return CacheResult.miss();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return null;
+            return CacheResult.miss();
         }
     }
 
