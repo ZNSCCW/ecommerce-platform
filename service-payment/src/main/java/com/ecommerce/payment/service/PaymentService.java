@@ -193,6 +193,13 @@ public class PaymentService {
         if (record.getStatus() != 0) {
             return "success";
         }
+        String totalAmount = params.get("total_amount");
+        if (totalAmount == null || record.getPayAmount() == null
+                || new BigDecimal(totalAmount).compareTo(record.getPayAmount()) != 0) {
+            log.warn("支付回调金额与流水不一致，拒绝更新: payNo={}, notifyAmount={}, recordAmount={}",
+                    payNo, totalAmount, record.getPayAmount());
+            return "failure";
+        }
 
         int updated;
         try {
@@ -242,14 +249,22 @@ public class PaymentService {
         return result != null && result.getCode() == 200;
     }
 
+    /**
+     * 订单状态冲突时的自动退款（如订单已超时取消、或同一订单重复发起支付导致第二笔冲突）。
+     *
+     * <p>注意：此处<b>不能</b>调用下游 {@code refundSource}——冲突意味着订单并未被本笔支付置为「已支付」
+     * （例如原本就是已取消态、库存早已回补），调下游退款只会因状态机拒绝而失败，
+     * 反而导致支付流水永远卡在 status=1。正确做法是仅退回支付侧资金并把本条支付流水置为已退款(3)。
+     */
     private void refundAfterConflict(PayRecord record) {
-        int source = record.getOrderSource() == null ? SOURCE_ORDER : record.getOrderSource();
         try {
-            // 先退下游再改流水：下游幂等，重复执行无副作用
-            refundSource(source, record.getOrderNo());
-            payRecordMapper.markRefunded(record.getPayNo());
+            // 模拟模式直接标记支付流水已退款；接入真实支付渠道时在此先调渠道原路退款接口
+            int refunded = payRecordMapper.markRefunded(record.getPayNo());
+            log.info("支付冲突自动退款完成: payNo={}, orderNo={}, updated={}",
+                    record.getPayNo(), record.getOrderNo(), refunded);
         } catch (Exception e) {
-            log.error("支付冲突自动退款失败，需人工介入: orderNo={}", record.getOrderNo(), e);
+            log.error("支付冲突自动退款失败，需人工介入: payNo={}, orderNo={}",
+                    record.getPayNo(), record.getOrderNo(), e);
         }
     }
 

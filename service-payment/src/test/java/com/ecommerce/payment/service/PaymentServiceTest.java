@@ -282,6 +282,36 @@ class PaymentServiceTest {
         verify(orderFeignClient, never()).refundByOrderNo(anyString());
     }
 
+    @Test
+    @DisplayName("回调金额与流水不一致：返回 failure，不更新流水")
+    void handleNotifyShouldRejectAmountMismatchWithPayRecord() {
+        Map<String, String> params = signedNotifyParams("P1", "T1", "0.01");
+        when(payRecordMapper.findByTradeNo("T1")).thenReturn(null);
+        when(payRecordMapper.findByPayNo("P1")).thenReturn(payRecord("P1", "O100", 0));
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("failure");
+
+        verify(payRecordMapper, never()).markPaid(anyString(), anyString());
+        verify(orderFeignClient, never()).payByOrderNo(anyString());
+    }
+
+    @Test
+    @DisplayName("回调冲突自动退款：订单已取消时仅将支付流水置为已退款，不误调下游订单退款")
+    void handleNotifyShouldRefundPayRecordOnlyWhenOrderStatusConflicts() {
+        Map<String, String> params = signedNotifyParams("P1", "T1", "100.00");
+        when(payRecordMapper.findByTradeNo("T1")).thenReturn(null);
+        when(payRecordMapper.findByPayNo("P1")).thenReturn(payRecord("P1", "O100", 0));
+        when(payRecordMapper.markPaid("P1", "T1")).thenReturn(1);
+        when(orderFeignClient.payByOrderNo("O100")).thenReturn(Result.error(3002, "订单状态不允许支付"));
+        when(payRecordMapper.markRefunded("P1")).thenReturn(1);
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("success");
+
+        verify(payRecordMapper).markRefunded("P1");
+        verify(orderFeignClient, never()).refundByOrderNo(anyString());
+        verify(seckillFeignClient, never()).refundByOrderNo(anyString());
+    }
+
     // -------------------------------------------------------------------- helpers
 
     private static PayRequest payRequest(String orderNo, String amount) {
