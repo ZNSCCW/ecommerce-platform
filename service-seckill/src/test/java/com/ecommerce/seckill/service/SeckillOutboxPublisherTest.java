@@ -81,6 +81,7 @@ class SeckillOutboxPublisherTest {
     void shouldClaimAndSendPendingMessagesInOneRound() {
         when(outboxMapper.claimPending(anyString(), eq(BATCH_SIZE), eq(LEASE_SECONDS))).thenReturn(2);
         when(outboxMapper.findClaimed(anyString())).thenReturn(List.of(outbox(1L, 0), outbox(2L, 0)));
+        when(outboxMapper.markSent(any(), anyString())).thenReturn(1);
 
         publisher.publishPending();
 
@@ -90,25 +91,19 @@ class SeckillOutboxPublisherTest {
         order.verify(outboxMapper).claimPending(anyString(), eq(BATCH_SIZE), eq(LEASE_SECONDS));
         order.verify(outboxMapper).findClaimed(anyString());
 
-        // 抢占与查询必须使用同一个实例标识，否则会去投递别的实例抢到的消息
+        // 抢占、查询、栅栏回写必须使用同一个实例标识
         ArgumentCaptor<String> claimedBy = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> queriedBy = ArgumentCaptor.forClass(String.class);
         verify(outboxMapper).claimPending(claimedBy.capture(), eq(BATCH_SIZE), eq(LEASE_SECONDS));
         verify(outboxMapper).findClaimed(queriedBy.capture());
-        assertThat(claimedBy.getValue()).isNotBlank().isEqualTo(queriedBy.getValue());
+        String id = claimedBy.getValue();
+        assertThat(id).isNotBlank().isEqualTo(queriedBy.getValue());
 
-        // 抢到 2 条就发 2 条
+        // 抢到 2 条就发 2 条，并用带 claimed_by 栅栏的条件更新置为 SENT
         verify(rocketMQTemplate, times(2)).syncSend(eq(TOPIC), any(Message.class));
-
-        // 两条都回写 status=1，并清空占用信息，把行彻底交还
-        ArgumentCaptor<SeckillOutbox> updated = ArgumentCaptor.forClass(SeckillOutbox.class);
-        verify(outboxMapper, times(2)).updateById(updated.capture());
-        assertThat(updated.getAllValues()).extracting(SeckillOutbox::getId).containsExactly(1L, 2L);
-        assertThat(updated.getAllValues()).allSatisfy(msg -> {
-            assertThat(msg.getStatus()).isEqualTo(SeckillOutbox.SENT);
-            assertThat(msg.getClaimedBy()).isNull();
-            assertThat(msg.getLeaseUntil()).isNull();
-        });
+        verify(outboxMapper).markSent(1L, id);
+        verify(outboxMapper).markSent(2L, id);
+        verify(outboxMapper, never()).updateById(any());
         // 成功路径不需要补偿
         verifyNoInteractions(redisTemplate);
     }
@@ -124,14 +119,10 @@ class SeckillOutboxPublisherTest {
 
         publisher.publishPending();
 
-        ArgumentCaptor<SeckillOutbox> updated = ArgumentCaptor.forClass(SeckillOutbox.class);
-        verify(outboxMapper).updateById(updated.capture());
-        SeckillOutbox saved = updated.getValue();
-        // retry_count 0 → 1，状态放回 PENDING 等下一轮，并释放占用
-        assertThat(saved.getRetryCount()).isEqualTo(1);
-        assertThat(saved.getStatus()).isEqualTo(SeckillOutbox.PENDING);
-        assertThat(saved.getClaimedBy()).isNull();
-        assertThat(saved.getLeaseUntil()).isNull();
+        ArgumentCaptor<String> claimedBy = ArgumentCaptor.forClass(String.class);
+        verify(outboxMapper).claimPending(claimedBy.capture(), eq(BATCH_SIZE), eq(LEASE_SECONDS));
+        // retry_count 0 → 1，带实例 ID 栅栏放回 PENDING 等下一轮
+        verify(outboxMapper).markRetry(1L, claimedBy.getValue(), 1);
         // 未到上限不能回补库存，否则同一份库存会被重复回补
         verifyNoInteractions(redisTemplate);
     }
@@ -143,24 +134,36 @@ class SeckillOutboxPublisherTest {
         // retryCount=9，本次失败后变成 10 == maxRetry，触发补偿
         when(outboxMapper.claimPending(anyString(), eq(BATCH_SIZE), eq(LEASE_SECONDS))).thenReturn(1);
         when(outboxMapper.findClaimed(anyString())).thenReturn(List.of(outbox(1L, 9)));
+        when(outboxMapper.markFailed(eq(1L), anyString(), eq(MAX_RETRY))).thenReturn(1);
+        when(redisTemplate.hasKey(STOCK_KEY)).thenReturn(true);
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         doThrow(new RuntimeException("mq unavailable"))
                 .when(rocketMQTemplate).syncSend(eq(TOPIC), any(Message.class));
 
         publisher.publishPending();
 
-        ArgumentCaptor<SeckillOutbox> updated = ArgumentCaptor.forClass(SeckillOutbox.class);
-        verify(outboxMapper).updateById(updated.capture());
-        SeckillOutbox saved = updated.getValue();
-        assertThat(saved.getRetryCount()).isEqualTo(MAX_RETRY);
-        assertThat(saved.getStatus()).isEqualTo(SeckillOutbox.FAILED);
-        assertThat(saved.getClaimedBy()).isNull();
-        assertThat(saved.getLeaseUntil()).isNull();
+        ArgumentCaptor<String> claimedBy = ArgumentCaptor.forClass(String.class);
+        verify(outboxMapper).claimPending(claimedBy.capture(), eq(BATCH_SIZE), eq(LEASE_SECONDS));
+        verify(outboxMapper).markFailed(1L, claimedBy.getValue(), MAX_RETRY);
 
-        // 库存 +1，并删掉 ordered / limit 两个标记，允许用户重新抢
+        // 库存 +1（仅当 stock key 仍存在），并删掉 ordered / limit 两个标记，允许用户重新抢
         verify(valueOperations, times(1)).increment(STOCK_KEY);
         verify(redisTemplate, times(1)).delete(ORDERED_KEY);
         verify(redisTemplate, times(1)).delete(LIMIT_KEY);
+    }
+
+    @Test
+    void shouldSkipCompensationWhenLeaseLostOnMaxRetry() {
+        // 租约过期被其他实例接管：markFailed 返回 0，本实例不能重复回补 Redis 库存
+        when(outboxMapper.claimPending(anyString(), eq(BATCH_SIZE), eq(LEASE_SECONDS))).thenReturn(1);
+        when(outboxMapper.findClaimed(anyString())).thenReturn(List.of(outbox(1L, 9)));
+        when(outboxMapper.markFailed(eq(1L), anyString(), eq(MAX_RETRY))).thenReturn(0);
+        doThrow(new RuntimeException("mq unavailable"))
+                .when(rocketMQTemplate).syncSend(eq(TOPIC), any(Message.class));
+
+        publisher.publishPending();
+
+        verifyNoInteractions(redisTemplate);
     }
 
     // ==================== 总开关关闭 ====================
@@ -185,7 +188,7 @@ class SeckillOutboxPublisherTest {
         publisher.publishPending();
 
         verify(outboxMapper).findClaimed(anyString());
-        verify(outboxMapper, never()).updateById(any());
+        verify(outboxMapper, never()).markSent(any(), anyString());
         verifyNoInteractions(rocketMQTemplate);
         verifyNoInteractions(redisTemplate);
     }

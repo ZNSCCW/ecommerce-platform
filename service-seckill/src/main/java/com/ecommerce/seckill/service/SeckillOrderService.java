@@ -32,8 +32,6 @@ import java.util.List;
 public class SeckillOrderService {
 
     private static final String STOCK_PREFIX = "seckill:stock:";
-    private static final String ORDERED_PREFIX = "seckill:ordered:";
-    private static final String LIMIT_PREFIX = "seckill:limit:";
 
     private final SeckillOrderMapper orderMapper;
     private final ProductFeignClient productFeignClient;
@@ -41,6 +39,14 @@ public class SeckillOrderService {
 
     @Value("${seckill.reconcile.batch-size:100}")
     private int reconcileBatchSize;
+
+    /**
+     * 查询当前用户在指定活动下的秒杀订单（供前端排队后轮询获取 orderNo 并发起支付）。
+     * 未建单完成时返回 null。
+     */
+    public SeckillOrder getUserOrder(Long userId, Long activityId) {
+        return orderMapper.findByUserAndActivity(userId, activityId);
+    }
 
     public SeckillOrderPayInfoVO getPayInfo(String orderNo) {
         SeckillOrder order = orderMapper.findByOrderNo(orderNo);
@@ -153,17 +159,21 @@ public class SeckillOrderService {
         return Integer.valueOf(1).equals(order.getStockDeducted());
     }
 
-    /** 回补 Redis 库存 + 清限购/已购标记；restoreSku=true 时再补真实库存 */
+    /**
+     * 回补库存：Redis 库存仍在有效期内时 +1；restoreSku=true 时同步回补真实 SKU 库存。
+     *
+     * <p>注意：此处<b>不删除</b> Redis 的 {@code seckill:ordered} / {@code seckill:limit} 标记。
+     * 数据库 {@code t_seckill_order} 存在 {@code uk_user_activity (user_id, activity_id)} 唯一约束，
+     * 已建单后取消/退款若放开 Redis 限购，用户重抢会再次扣减 Redis 库存，但消费端查到旧单会跳过建单，
+     * 导致 Redis 库存永久泄漏。保留限购标记既保证缓存与数据库约束一致，也防止反复下单取消恶意占库存。
+     */
     private void compensate(SeckillOrder order, boolean restoreSku) {
-        String suffix = order.getActivityId() + ":" + order.getSkuId() + ":" + order.getUserId();
         String stockKey = STOCK_PREFIX + order.getActivityId() + ":" + order.getSkuId();
         try {
             // 活动结束后 stock key 已过期，此时加回去会留下无 TTL 的脏 key
             if (Boolean.TRUE.equals(redisTemplate.hasKey(stockKey))) {
                 redisTemplate.opsForValue().increment(stockKey);
             }
-            redisTemplate.delete(ORDERED_PREFIX + suffix);
-            redisTemplate.delete(LIMIT_PREFIX + suffix);
         } catch (Exception e) {
             log.error("回补 Redis 失败，需人工核对: orderNo={}", order.getOrderNo(), e);
         }

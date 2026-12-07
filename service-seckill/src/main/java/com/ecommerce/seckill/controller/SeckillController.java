@@ -4,7 +4,9 @@ import com.ecommerce.common.Result;
 import com.ecommerce.seckill.dto.SeckillRequest;
 import com.ecommerce.seckill.dto.SeckillResponse;
 import com.ecommerce.seckill.entity.SeckillActivity;
+import com.ecommerce.seckill.entity.SeckillOrder;
 import com.ecommerce.seckill.entity.SeckillProduct;
+import com.ecommerce.seckill.service.SeckillOrderService;
 import com.ecommerce.seckill.service.SeckillService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -19,6 +21,7 @@ import java.util.List;
 public class SeckillController {
 
     private final SeckillService seckillService;
+    private final SeckillOrderService seckillOrderService;
 
     /**
      * 秒杀接口
@@ -51,6 +54,15 @@ public class SeckillController {
     @GetMapping("/stock/{activityId}/{skuId}")
     public Result<Integer> getStock(@PathVariable Long activityId, @PathVariable Long skuId) {
         return Result.success(seckillService.getStock(activityId, skuId));
+    }
+
+    /**
+     * 查询当前用户在某活动下的秒杀订单（排队后轮询拿到 orderNo，再调用支付接口）
+     */
+    @GetMapping("/order/{activityId}")
+    public Result<SeckillOrder> getMyOrder(@RequestAttribute("userId") Long userId,
+                                           @PathVariable Long activityId) {
+        return Result.success(seckillOrderService.getUserOrder(userId, activityId));
     }
 
     /**

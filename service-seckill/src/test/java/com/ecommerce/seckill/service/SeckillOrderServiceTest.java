@@ -71,6 +71,16 @@ class SeckillOrderServiceTest {
     @InjectMocks
     private SeckillOrderService seckillOrderService;
 
+    // ==================== getUserOrder ====================
+
+    @Test
+    void getUserOrderShouldDelegateToMapper() {
+        SeckillOrder existing = order(ORDER_NO, SeckillOrder.PENDING, 1);
+        when(orderMapper.findByUserAndActivity(USER_ID, ACTIVITY_ID)).thenReturn(existing);
+
+        assertThat(seckillOrderService.getUserOrder(USER_ID, ACTIVITY_ID)).isSameAs(existing);
+    }
+
     // ==================== getPayInfo ====================
 
     @Test
@@ -192,10 +202,10 @@ class SeckillOrderServiceTest {
 
         assertThat(seckillOrderService.cancel(ORDER_NO, CANCEL_REASON)).isTrue();
 
-        // Redis 库存 +1，并删掉已购/限购两个标记，允许用户重新抢
+        // Redis 库存 +1；不删除 ordered/limit 标记，与 uk_user_activity 唯一约束保持一致，防止重抢泄漏库存
         verify(valueOperations).increment(STOCK_KEY);
-        verify(redisTemplate).delete(ORDERED_KEY);
-        verify(redisTemplate).delete(LIMIT_KEY);
+        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        verify(redisTemplate, never()).delete(LIMIT_KEY);
         // 真实库存确实扣过，需要按订单数量回补
         verify(productFeignClient).restoreStock(SKU_ID, 2);
     }
@@ -208,8 +218,8 @@ class SeckillOrderServiceTest {
 
         assertThat(seckillOrderService.cancel(ORDER_NO, CANCEL_REASON)).isTrue();
 
-        verify(redisTemplate).delete(ORDERED_KEY);
-        verify(redisTemplate).delete(LIMIT_KEY);
+        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        verify(redisTemplate, never()).delete(LIMIT_KEY);
         // stock key 已过期时不能回补，否则留下无 TTL 的脏 key
         verify(redisTemplate, never()).opsForValue();
         // 没扣过真实库存，不能凭空加回去
@@ -229,8 +239,8 @@ class SeckillOrderServiceTest {
 
         verify(orderMapper).markCanceled(ORDER_NO, "真实库存扣减失败");
         verify(valueOperations).increment(STOCK_KEY);
-        verify(redisTemplate).delete(ORDERED_KEY);
-        verify(redisTemplate).delete(LIMIT_KEY);
+        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        verify(redisTemplate, never()).delete(LIMIT_KEY);
         // 真实库存从未扣成功：即使订单标记为已扣，也不能调用 restoreStock
         verify(productFeignClient, never()).restoreStock(anyLong(), anyInt());
     }
@@ -267,8 +277,8 @@ class SeckillOrderServiceTest {
         seckillOrderService.refund(ORDER_NO);
 
         verify(valueOperations).increment(STOCK_KEY);
-        verify(redisTemplate).delete(ORDERED_KEY);
-        verify(redisTemplate).delete(LIMIT_KEY);
+        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        verify(redisTemplate, never()).delete(LIMIT_KEY);
         verify(productFeignClient).restoreStock(SKU_ID, 2);
     }
 
@@ -280,8 +290,8 @@ class SeckillOrderServiceTest {
 
         seckillOrderService.refund(ORDER_NO);
 
-        verify(redisTemplate).delete(ORDERED_KEY);
-        verify(redisTemplate).delete(LIMIT_KEY);
+        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        verify(redisTemplate, never()).delete(LIMIT_KEY);
         verify(redisTemplate, never()).opsForValue();
         verify(productFeignClient, never()).restoreStock(anyLong(), anyInt());
     }

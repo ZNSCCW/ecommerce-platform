@@ -45,4 +45,31 @@ public interface SeckillOutboxMapper extends BaseMapper<SeckillOutbox> {
     @Update("UPDATE t_seckill_outbox SET status = 0, claimed_by = NULL, lease_until = NULL, updated_at = NOW() " +
             "WHERE status = 3 AND lease_until < NOW()")
     int releaseExpired();
+
+    /**
+     * 投递成功条件回写（带 claimed_by 栅栏校验，防止租约过期被他机接管后旧实例误覆盖）。
+     */
+    @Update("UPDATE t_seckill_outbox SET status = 1, claimed_by = NULL, lease_until = NULL, updated_at = NOW() " +
+            "WHERE id = #{id} AND status = 3 AND claimed_by = #{instanceId}")
+    int markSent(@Param("id") Long id, @Param("instanceId") String instanceId);
+
+    /**
+     * 投递失败未达上限：放回待投递并累加 retry_count（带 claimed_by 栅栏校验）。
+     */
+    @Update("UPDATE t_seckill_outbox SET status = 0, retry_count = #{retryCount}, " +
+            "claimed_by = NULL, lease_until = NULL, updated_at = NOW() " +
+            "WHERE id = #{id} AND status = 3 AND claimed_by = #{instanceId}")
+    int markRetry(@Param("id") Long id,
+                  @Param("instanceId") String instanceId,
+                  @Param("retryCount") int retryCount);
+
+    /**
+     * 投递失败达到上限：标记为最终失败（带 claimed_by 栅栏校验；仅返回 1 时才执行 Redis 库存补偿，防重复回补）。
+     */
+    @Update("UPDATE t_seckill_outbox SET status = 2, retry_count = #{retryCount}, " +
+            "claimed_by = NULL, lease_until = NULL, updated_at = NOW() " +
+            "WHERE id = #{id} AND status = 3 AND claimed_by = #{instanceId}")
+    int markFailed(@Param("id") Long id,
+                   @Param("instanceId") String instanceId,
+                   @Param("retryCount") int retryCount);
 }

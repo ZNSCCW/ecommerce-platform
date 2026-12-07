@@ -11,7 +11,6 @@ import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -98,10 +97,10 @@ public class SeckillOutboxPublisher {
     private boolean send(SeckillOutbox msg) {
         try {
             rocketMQTemplate.syncSend(TOPIC, MessageBuilder.withPayload(msg.getPayload()).build());
-            msg.setStatus(SeckillOutbox.SENT);
-            releaseClaim(msg);
-            msg.setUpdatedAt(LocalDateTime.now());
-            outboxMapper.updateById(msg);
+            int updated = outboxMapper.markSent(msg.getId(), instanceId);
+            if (updated == 0) {
+                log.warn("[outbox] instanceId={} 租约已丢失，跳过成功回写: id={}", instanceId, msg.getId());
+            }
             return true;
         } catch (Exception e) {
             handleFailure(msg, e);
@@ -111,33 +110,30 @@ public class SeckillOutboxPublisher {
 
     private void handleFailure(SeckillOutbox msg, Exception e) {
         int retry = (msg.getRetryCount() == null ? 0 : msg.getRetryCount()) + 1;
-        msg.setRetryCount(retry);
-        msg.setUpdatedAt(LocalDateTime.now());
-        releaseClaim(msg);
         if (retry >= maxRetry) {
-            msg.setStatus(SeckillOutbox.FAILED);
-            outboxMapper.updateById(msg);
+            int updated = outboxMapper.markFailed(msg.getId(), instanceId, retry);
+            if (updated == 0) {
+                // 租约已被其他实例接管：绝不能再补偿 Redis，否则会多回补一份库存
+                log.warn("[outbox] instanceId={} 租约已丢失，跳过失败补偿: id={}", instanceId, msg.getId());
+                return;
+            }
             compensate(msg);
             log.error("[outbox] instanceId={} 投递失败已达上限({}), 已回补库存: id={}, user={}",
                     instanceId, maxRetry, msg.getId(), msg.getUserId(), e);
         } else {
-            msg.setStatus(SeckillOutbox.PENDING);
-            outboxMapper.updateById(msg);
+            outboxMapper.markRetry(msg.getId(), instanceId, retry);
             log.warn("[outbox] instanceId={} 投递失败, 第 {}/{} 次重试: id={}",
                     instanceId, retry, maxRetry, msg.getId(), e);
         }
     }
 
-    /** 交还占用：清空 claimed_by / lease_until，把行释放给其他实例或下一轮 */
-    private void releaseClaim(SeckillOutbox msg) {
-        msg.setClaimedBy(null);
-        msg.setLeaseUntil(null);
-    }
-
-    /** 回补：Redis 库存 +1，并清掉该用户的已购/限购标记，允许他重新抢 */
+    /** 回补：Redis 库存仍在有效期内时 +1，并清掉该用户的已购/限购标记（尚未建单，允许重抢） */
     private void compensate(SeckillOutbox msg) {
+        String stockKey = STOCK_PREFIX + msg.getActivityId() + ":" + msg.getSkuId();
         String suffix = msg.getActivityId() + ":" + msg.getSkuId() + ":" + msg.getUserId();
-        redisTemplate.opsForValue().increment(STOCK_PREFIX + msg.getActivityId() + ":" + msg.getSkuId());
+        if (Boolean.TRUE.equals(redisTemplate.hasKey(stockKey))) {
+            redisTemplate.opsForValue().increment(stockKey);
+        }
         redisTemplate.delete(ORDERED_PREFIX + suffix);
         redisTemplate.delete(LIMIT_PREFIX + suffix);
     }
