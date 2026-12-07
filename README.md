@@ -245,6 +245,7 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 | 方法 | 路径 | 说明 | 需登录 |
 |------|------|------|--------|
 | POST | `/api/seckill` | 秒杀下单 | ✅ |
+| GET | `/api/seckill/order/{activityId}` | 查询我的秒杀订单（获取 orderNo 支付） | ✅ |
 | GET | `/api/seckill/activities` | 秒杀活动列表 | ❌ |
 | GET | `/api/seckill/stock/{activityId}/{skuId}` | 实时库存 | ❌ |
 | POST | `/api/seckill/warm-up/{activityId}` | 预热库存 | ✅ |
@@ -305,6 +306,7 @@ releaseExpired: 租约过期仍停在 status=3 的消息放回 status=0
 ```
 
 - 互斥在数据库行锁层，不依赖 JVM `synchronized`；
+- 回写状态（成功/重试/失败补偿）均带 `WHERE id = ? AND status = 3 AND claimed_by = 本实例` 栅栏校验，租约丢失不会误覆盖或重复回补库存；
 - 实例崩溃后，租约到期由其他实例接管，不会永久卡住；
 - 语义是 at-least-once，消费端用唯一索引 + `stock_deducted` 做幂等。
 
@@ -402,7 +404,7 @@ V2 的设计：
 mvn test
 ```
 
-当前共 **102 个单测**（common 9 / gateway 7 / order 35 / payment 12 / seckill 35 / product 4），全部通过：
+当前共 **119 个单测**（common 12 / gateway 7 / user 4 / product 10 / order 35 / seckill 37 / payment 14），全部通过：
 
 - 单测不依赖 MySQL / Redis / MQ：外部依赖用 Mockito 隔离，`mvn test` 在任意机器可直接跑；
 - 覆盖范围：订单状态机与补偿/幂等/退款、支付金额与归属校验、双订单来源路由、HMAC 验签与回调幂等、
