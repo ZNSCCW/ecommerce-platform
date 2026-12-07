@@ -77,6 +77,10 @@ public abstract class BaseJwtAuthFilter extends OncePerRequestFilter {
                 return;
             }
             Claims claims = JwtUtil.parseToken(token);
+            if (!"access".equals(claims.get("type", String.class))) {
+                writeUnauthorized(response, "Token类型无效");
+                return;
+            }
             userId = Long.parseLong(claims.getSubject());
             role = claims.get("role", String.class);
         } catch (Exception e) {

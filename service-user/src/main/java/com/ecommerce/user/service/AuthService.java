@@ -107,7 +107,7 @@ public class AuthService {
     }
 
     /**
-     * 刷新 Token
+     * 刷新 Token（含类型校验、禁用拦截、非法 Token 转 401 与 RefreshToken 轮换）
      */
     public LoginResponse refreshToken(String refreshToken) {
         // 检查是否在黑名单中
@@ -115,7 +115,13 @@ public class AuthService {
             throw new BusinessException(ResultCode.TOKEN_INVALID);
         }
 
-        Claims claims = JwtUtil.parseToken(refreshToken);
+        Claims claims;
+        try {
+            claims = JwtUtil.parseToken(refreshToken);
+        } catch (Exception e) {
+            throw new BusinessException(ResultCode.TOKEN_INVALID);
+        }
+
         String type = claims.get("type", String.class);
         if (!"refresh".equals(type)) {
             throw new BusinessException(ResultCode.TOKEN_INVALID);
@@ -126,7 +132,12 @@ public class AuthService {
         if (user == null) {
             throw new BusinessException(ResultCode.USER_NOT_FOUND);
         }
+        if (Integer.valueOf(0).equals(user.getStatus())) {
+            throw new BusinessException(ResultCode.USER_DISABLED);
+        }
 
+        // Refresh Token 轮换：签发新双 Token 前将旧 refreshToken 拉黑，防止重放
+        blacklistToken(refreshToken);
         return buildLoginResponse(user);
     }
 
