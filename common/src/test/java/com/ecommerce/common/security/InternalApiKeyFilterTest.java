@@ -125,6 +125,28 @@ class InternalApiKeyFilterTest {
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
     }
 
+    @Test
+    void productInternalPathShouldBeProtectedByInternalApiKeyFilter() throws Exception {
+        MockHttpServletRequest unauthReq = request("PUT", "/internal/product/sku/stock/deduct");
+        MockHttpServletResponse unauthResp = new MockHttpServletResponse();
+        MockFilterChain unauthChain = new MockFilterChain();
+
+        filter.doFilter(unauthReq, unauthResp, unauthChain);
+
+        assertThat(unauthResp.getStatus()).isEqualTo(401);
+        assertThat(unauthChain.getRequest()).isNull();
+
+        MockHttpServletRequest authReq = request("PUT", "/internal/product/sku/stock/deduct");
+        authReq.addHeader(InternalApiKeyFilter.HEADER, KEY);
+        MockHttpServletResponse authResp = new MockHttpServletResponse();
+        MockFilterChain authChain = new MockFilterChain();
+
+        filter.doFilter(authReq, authResp, authChain);
+
+        assertThat(authResp.getStatus()).isEqualTo(200);
+        assertThat(authChain.getRequest()).isSameAs(authReq);
+    }
+
     private MockHttpServletRequest request(String method, String uri) {
         return new MockHttpServletRequest(method, uri);
     }

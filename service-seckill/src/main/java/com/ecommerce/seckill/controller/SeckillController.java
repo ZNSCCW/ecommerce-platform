@@ -57,12 +57,14 @@ public class SeckillController {
     }
 
     /**
-     * 查询当前用户在某活动下的秒杀订单（排队后轮询拿到 orderNo，再调用支付接口）
+     * 查询当前用户在某活动下的秒杀订单（排队后轮询拿到 orderNo，再调用支付接口）。
+     * 传 skuId 时按 (userId, activityId, skuId) 精确查单，不传时按 (userId, activityId) 取最新有效单。
      */
     @GetMapping("/order/{activityId}")
     public Result<SeckillOrder> getMyOrder(@RequestAttribute("userId") Long userId,
-                                           @PathVariable Long activityId) {
-        return Result.success(seckillOrderService.getUserOrder(userId, activityId));
+                                           @PathVariable Long activityId,
+                                           @RequestParam(value = "skuId", required = false) Long skuId) {
+        return Result.success(seckillOrderService.getUserOrder(userId, activityId, skuId));
     }
 
     /**

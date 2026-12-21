@@ -39,3 +39,17 @@ rocketmq:
   name-server: localhost:9876
   producer:
     group: seckill-producer-group
+
+# 雪花算法节点配置（多实例部署时通过环境变量分别指定，避免 ID 冲突）
+snowflake:
+  worker-id: ${SNOWFLAKE_WORKER_ID:1}
+  datacenter-id: ${SNOWFLAKE_DATACENTER_ID:2}
+
+# 秒杀定时任务线程池与 Outbox 熔断参数
+seckill:
+  scheduler:
+    pool-size: 4
+  outbox:
+    circuit-breaker-threshold: 5
+  config-cache:
+    max-entries: 10000

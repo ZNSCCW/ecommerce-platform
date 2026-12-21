@@ -21,6 +21,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -107,17 +108,22 @@ public class AuthService {
     }
 
     /**
-     * 刷新 Token（含类型校验、禁用拦截、非法 Token 转 401 与 RefreshToken 轮换）
+     * 刷新 Token（含类型校验、禁用拦截、非法 Token 转 401 与原子 RefreshToken 轮换防并发重放）
      */
     public LoginResponse refreshToken(String refreshToken) {
-        // 检查是否在黑名单中
-        if (Boolean.TRUE.equals(redisTemplate.hasKey(TOKEN_BLACKLIST_PREFIX + refreshToken))) {
+        String normalized = refreshToken == null ? "" : refreshToken.trim();
+        if (normalized.isEmpty()) {
+            throw new BusinessException(ResultCode.TOKEN_INVALID);
+        }
+
+        // 快速拦截已在黑名单中的旧 Token，减少无效查库
+        if (Boolean.TRUE.equals(redisTemplate.hasKey(TOKEN_BLACKLIST_PREFIX + normalized))) {
             throw new BusinessException(ResultCode.TOKEN_INVALID);
         }
 
         Claims claims;
         try {
-            claims = JwtUtil.parseToken(refreshToken);
+            claims = JwtUtil.parseToken(normalized);
         } catch (Exception e) {
             throw new BusinessException(ResultCode.TOKEN_INVALID);
         }
@@ -136,8 +142,17 @@ public class AuthService {
             throw new BusinessException(ResultCode.USER_DISABLED);
         }
 
-        // Refresh Token 轮换：签发新双 Token 前将旧 refreshToken 拉黑，防止重放
-        blacklistToken(refreshToken);
+        // Refresh Token 原子消费（Redis SET NX PX）：并发重放同一 refreshToken 时只有一个请求能成功
+        long expire = claims.getExpiration().getTime() - System.currentTimeMillis();
+        if (expire <= 0) {
+            throw new BusinessException(ResultCode.TOKEN_INVALID);
+        }
+        Boolean consumed = redisTemplate.opsForValue().setIfAbsent(
+                TOKEN_BLACKLIST_PREFIX + normalized, "1", expire, TimeUnit.MILLISECONDS);
+        if (!Boolean.TRUE.equals(consumed)) {
+            throw new BusinessException(ResultCode.TOKEN_INVALID);
+        }
+
         return buildLoginResponse(user);
     }
 
@@ -155,11 +170,15 @@ public class AuthService {
      * 将单个 Token 加入黑名单
      */
     private void blacklistToken(String token) {
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        String normalized = token.trim();
         try {
-            Claims claims = JwtUtil.parseToken(token);
+            Claims claims = JwtUtil.parseToken(normalized);
             long expire = claims.getExpiration().getTime() - System.currentTimeMillis();
             if (expire > 0) {
-                redisTemplate.opsForValue().set(TOKEN_BLACKLIST_PREFIX + token, "1",
+                redisTemplate.opsForValue().set(TOKEN_BLACKLIST_PREFIX + normalized, "1",
                         expire, TimeUnit.MILLISECONDS);
             }
         } catch (Exception e) {
@@ -177,7 +196,11 @@ public class AuthService {
         }
 
         List<Role> roles = roleMapper.findByUserId(userId);
-        List<String> roleNames = roles.stream().map(Role::getCode).collect(Collectors.toList());
+        List<String> roleNames = roles.stream()
+                .map(Role::getCode)
+                .filter(code -> code != null && !code.isBlank())
+                .sorted(ROLE_CODE_COMPARATOR)
+                .collect(Collectors.toList());
 
         List<String> permissions = permissionMapper.findByUserId(userId)
                 .stream().map(Permission::getPermission)
@@ -194,12 +217,34 @@ public class AuthService {
         return resp;
     }
 
+    /** 确定性角色优先级：SUPER_ADMIN > ADMIN > 其他角色 > USER，避免 SQL 无序导致多角色用户随机拿到低权限 */
+    private static final Comparator<String> ROLE_CODE_COMPARATOR = Comparator
+            .comparingInt(AuthService::rolePriority)
+            .thenComparing(Comparator.naturalOrder());
+
+    private static int rolePriority(String code) {
+        if ("SUPER_ADMIN".equalsIgnoreCase(code)) {
+            return 0;
+        }
+        if ("ADMIN".equalsIgnoreCase(code)) {
+            return 1;
+        }
+        if ("USER".equalsIgnoreCase(code)) {
+            return 100;
+        }
+        return 50;
+    }
+
     /**
      * 构建登录响应（生成双 Token）
      */
     private LoginResponse buildLoginResponse(User user) {
         List<Role> roles = roleMapper.findByUserId(user.getId());
-        String roleCode = roles.isEmpty() ? "USER" : roles.get(0).getCode();
+        String roleCode = roles == null ? "USER" : roles.stream()
+                .map(Role::getCode)
+                .filter(code -> code != null && !code.isBlank())
+                .min(ROLE_CODE_COMPARATOR)
+                .orElse("USER");
 
         String accessToken = JwtUtil.generateAccessToken(user.getId(), roleCode);
         String refreshToken = JwtUtil.generateRefreshToken(user.getId());

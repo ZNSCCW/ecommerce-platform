@@ -20,8 +20,11 @@ public class Order {
 
     private BigDecimal payAmount;
 
-    /** 0-待支付 1-已支付 2-已发货 3-已完成 4-已取消 */
+    /** 0-待支付 1-已支付 2-已发货 3-已完成 4-已取消 5-已退款 */
     private Integer status;
+
+    /** 支付流水号（用于区分同一支付单幂等重试与重复支付冲突） */
+    private String payNo;
 
     private LocalDateTime payTime;
 

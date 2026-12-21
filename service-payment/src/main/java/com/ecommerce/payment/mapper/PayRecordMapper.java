@@ -14,11 +14,11 @@ public interface PayRecordMapper extends BaseMapper<PayRecord> {
     PayRecord findByTradeNo(String tradeNo);
 
     /**
-     * 按订单号查询支付流水：优先返回已支付(1)或已退款(3)的记录，
-     * 避免用户多次发起支付产生多条待支付流水后，按 id 倒序误命中未支付记录导致无法退款。
+     * 按订单号查询支付流水：优先返回已支付(1)，其次已退款(3)，最后待支付/失败，
+     * 避免冲突自动退款(3)的新流水遮蔽原本已支付(1)的有效流水。
      */
     @Select("SELECT * FROM t_pay_record WHERE order_no = #{orderNo} AND deleted = 0 " +
-            "ORDER BY CASE WHEN status IN (1, 3) THEN 0 ELSE 1 END, id DESC LIMIT 1")
+            "ORDER BY CASE WHEN status = 1 THEN 0 WHEN status = 3 THEN 1 ELSE 2 END, id DESC LIMIT 1")
     PayRecord findByOrderNo(String orderNo);
 
     @Select("SELECT * FROM t_pay_record WHERE pay_no = #{payNo} AND deleted = 0 ORDER BY id DESC LIMIT 1")

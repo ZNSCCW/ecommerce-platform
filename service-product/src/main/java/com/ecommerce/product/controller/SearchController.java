@@ -4,6 +4,7 @@ import com.ecommerce.common.Result;
 import com.ecommerce.product.dto.ProductSearchRequest;
 import com.ecommerce.product.dto.SearchResult;
 import com.ecommerce.product.service.SearchService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
@@ -16,7 +17,7 @@ public class SearchController {
     private final SearchService searchService;
 
     @PostMapping
-    public Result<SearchResult> search(@RequestBody ProductSearchRequest request) {
+    public Result<SearchResult> search(@Valid @RequestBody ProductSearchRequest request) {
         return Result.success(searchService.search(request));
     }
 

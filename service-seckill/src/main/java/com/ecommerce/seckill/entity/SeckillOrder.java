@@ -39,8 +39,11 @@ public class SeckillOrder {
     /** 0-待支付 1-已支付 2-已取消 3-已退款 */
     private Integer status;
 
-    /** 真实 SKU 库存是否已扣减：0-未扣 1-已扣；用于消费重试与失败补偿 */
+    /** 真实 SKU 库存是否已扣减：0-未扣 1-已扣；用于消费重试、支付门禁与失败补偿 */
     private Integer stockDeducted;
+
+    /** 支付流水号（用于区分同一支付单幂等重试与重复支付冲突） */
+    private String payNo;
 
     private LocalDateTime payTime;
 

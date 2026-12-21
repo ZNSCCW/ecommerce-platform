@@ -2,6 +2,7 @@ package com.ecommerce.seckill.service;
 
 import com.ecommerce.common.BusinessException;
 import com.ecommerce.common.ResultCode;
+import com.ecommerce.seckill.config.SeckillRedisScripts;
 import com.ecommerce.seckill.dto.SeckillOrderPayInfoVO;
 import com.ecommerce.seckill.entity.SeckillOrder;
 import com.ecommerce.seckill.feign.ProductFeignClient;
@@ -13,6 +14,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -41,17 +43,38 @@ public class SeckillOrderService {
     private int reconcileBatchSize;
 
     /**
-     * 查询当前用户在指定活动下的秒杀订单（供前端排队后轮询获取 orderNo 并发起支付）。
-     * 未建单完成时返回 null。
+     * 查询当前用户在指定活动下的秒杀订单（向后兼容未传 skuId 的调用）。
+     * 真实库存尚未扣减完成（stock_deducted != 1）时返回 null，避免过早暴露可支付单号。
      */
     public SeckillOrder getUserOrder(Long userId, Long activityId) {
-        return orderMapper.findByUserAndActivity(userId, activityId);
+        return getUserOrder(userId, activityId, null);
+    }
+
+    /**
+     * 查询当前用户在指定活动（可选指定 SKU）下的秒杀订单。
+     * <ul>
+     *   <li>传 skuId 时按 (userId, activityId, skuId) 精确查询；</li>
+     *   <li>未传 skuId 时按 (userId, activityId) 取最新有效单；</li>
+     *   <li>扣真实库存完成前（stock_deducted != 1）一律返回 null。</li>
+     * </ul>
+     */
+    public SeckillOrder getUserOrder(Long userId, Long activityId, Long skuId) {
+        SeckillOrder order = skuId != null
+                ? orderMapper.findByUserActivityAndSku(userId, activityId, skuId)
+                : orderMapper.findByUserAndActivity(userId, activityId);
+        if (order == null || !isStockDeducted(order)) {
+            return null;
+        }
+        return order;
     }
 
     public SeckillOrderPayInfoVO getPayInfo(String orderNo) {
         SeckillOrder order = orderMapper.findByOrderNo(orderNo);
         if (order == null) {
             throw new BusinessException(ResultCode.ORDER_NOT_FOUND.getCode(), "秒杀订单不存在");
+        }
+        if (!isStockDeducted(order)) {
+            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR.getCode(), "秒杀订单库存尚未扣减完成，暂不可支付");
         }
         SeckillOrderPayInfoVO vo = new SeckillOrderPayInfoVO();
         vo.setOrderNo(order.getOrderNo());
@@ -62,9 +85,22 @@ public class SeckillOrderService {
         return vo;
     }
 
-    /** 支付成功：0→1，幂等 */
+    /** 支付成功（向后兼容未传 payNo 的调用） */
     public void pay(String orderNo) {
-        if (orderMapper.markPaid(orderNo) > 0) {
+        pay(orderNo, null);
+    }
+
+    /**
+     * 支付成功：0→1（要求 stock_deducted=1）并记录 pay_no。
+     * <ul>
+     *   <li>已由同一 payNo 支付成功 → 幂等返回；</li>
+     *   <li>已由其他 payNo 支付成功 → 抛 {@link ResultCode#ORDER_PAY_CONFLICT}，触发支付侧自动退款；</li>
+     *   <li>库存未扣减完成 / 已取消 / 已退款 → 抛 {@link ResultCode#ORDER_STATUS_ERROR}，触发支付侧自动退款。</li>
+     * </ul>
+     */
+    public void pay(String orderNo, String payNo) {
+        String normalizedPayNo = (payNo == null || payNo.isBlank()) ? null : payNo.trim();
+        if (orderMapper.markPaid(orderNo, normalizedPayNo) > 0) {
             return;
         }
         SeckillOrder order = orderMapper.findByOrderNo(orderNo);
@@ -72,7 +108,19 @@ public class SeckillOrderService {
             throw new BusinessException(ResultCode.ORDER_NOT_FOUND.getCode(), "秒杀订单不存在");
         }
         if (Integer.valueOf(SeckillOrder.PAID).equals(order.getStatus())) {
-            return;
+            if (normalizedPayNo != null) {
+                if (normalizedPayNo.equals(order.getPayNo())) {
+                    return;
+                }
+                throw new BusinessException(ResultCode.ORDER_PAY_CONFLICT.getCode(), "秒杀订单已由其他支付单支付");
+            }
+            if (order.getPayNo() == null) {
+                return;
+            }
+            throw new BusinessException(ResultCode.ORDER_PAY_CONFLICT.getCode(), "秒杀订单已由其他支付单支付");
+        }
+        if (Integer.valueOf(SeckillOrder.PENDING).equals(order.getStatus()) && !isStockDeducted(order)) {
+            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR.getCode(), "秒杀订单库存尚未扣减完成，不可支付");
         }
         throw new BusinessException(ResultCode.ORDER_STATUS_ERROR.getCode(), "秒杀订单状态不允许支付");
     }
@@ -160,20 +208,20 @@ public class SeckillOrderService {
     }
 
     /**
-     * 回补库存：Redis 库存仍在有效期内时 +1；restoreSku=true 时同步回补真实 SKU 库存。
+     * 回补库存：通过原子 Lua 脚本在 Redis 库存 key 仍在有效期内时回加；restoreSku=true 时携带 orderNo 幂等回补真实 SKU 库存。
      *
-     * <p>注意：此处<b>不删除</b> Redis 的 {@code seckill:ordered} / {@code seckill:limit} 标记。
-     * 数据库 {@code t_seckill_order} 存在 {@code uk_user_activity (user_id, activity_id)} 唯一约束，
+     * <p>注意：此处<b>不删除</b> Redis 的 {@code seckill:limit} 标记。
+     * 数据库 {@code t_seckill_order} 存在 {@code uk_user_activity_sku (user_id, activity_id, sku_id)} 唯一约束，
      * 已建单后取消/退款若放开 Redis 限购，用户重抢会再次扣减 Redis 库存，但消费端查到旧单会跳过建单，
      * 导致 Redis 库存永久泄漏。保留限购标记既保证缓存与数据库约束一致，也防止反复下单取消恶意占库存。
      */
     private void compensate(SeckillOrder order, boolean restoreSku) {
         String stockKey = STOCK_PREFIX + order.getActivityId() + ":" + order.getSkuId();
+        int qty = (order.getQuantity() == null || order.getQuantity() <= 0) ? 1 : order.getQuantity();
         try {
-            // 活动结束后 stock key 已过期，此时加回去会留下无 TTL 的脏 key
-            if (Boolean.TRUE.equals(redisTemplate.hasKey(stockKey))) {
-                redisTemplate.opsForValue().increment(stockKey);
-            }
+            // 原子 Lua 回补：活动结束后 stock key 已过期时不回写，避免制造无 TTL 的脏 key
+            redisTemplate.execute(SeckillRedisScripts.RESTORE_STOCK_SCRIPT,
+                    Collections.singletonList(stockKey), String.valueOf(qty));
         } catch (Exception e) {
             log.error("回补 Redis 失败，需人工核对: orderNo={}", order.getOrderNo(), e);
         }
@@ -181,8 +229,7 @@ public class SeckillOrderService {
             return;
         }
         try {
-            productFeignClient.restoreStock(order.getSkuId(),
-                    order.getQuantity() == null ? 1 : order.getQuantity());
+            productFeignClient.restoreStock(order.getSkuId(), qty, order.getOrderNo());
         } catch (Exception e) {
             log.error("回补真实库存失败，需对账: orderNo={}, skuId={}", order.getOrderNo(), order.getSkuId(), e);
         }

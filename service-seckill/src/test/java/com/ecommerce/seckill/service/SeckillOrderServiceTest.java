@@ -1,6 +1,8 @@
 package com.ecommerce.seckill.service;
 
 import com.ecommerce.common.BusinessException;
+import com.ecommerce.common.ResultCode;
+import com.ecommerce.seckill.config.SeckillRedisScripts;
 import com.ecommerce.seckill.dto.SeckillOrderPayInfoVO;
 import com.ecommerce.seckill.entity.SeckillOrder;
 import com.ecommerce.seckill.feign.ProductFeignClient;
@@ -11,7 +13,6 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -19,9 +20,12 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -31,15 +35,8 @@ import static org.mockito.Mockito.when;
 /**
  * {@link SeckillOrderService} 单元测试（纯 Mockito，不加载 Spring、不连 MySQL/Redis/Feign）。
  *
- * <p>覆盖支付、取消、退款、扣库存失败补偿与对账兜底五条路径，重点验证：
- * <ul>
- *   <li>条件更新（markXxx）的幂等与「返回 0 后回查状态」的分支；</li>
- *   <li>Redis 回补只在 stock key 仍存在时执行，回补 key 与限购/已购标记的删除；</li>
- *   <li>真实 SKU 库存只有 stock_deducted=1 才回补；扣库存失败补偿恒不回补真实库存。</li>
- * </ul>
- *
- * <p>注意：{@code @Value} 字段 {@code reconcileBatchSize} 不会被 {@code @InjectMocks} 注入，
- * 对账用例里它的值为 0，因此查询方法统一用 {@code anyInt()} 打桩与校验。
+ * <p>覆盖：stock_deducted=1 支付/查单门禁、按 (userId, activityId, skuId) 查单、
+ * payNo 同单幂等与异单冲突(3003)、原子 Lua 回补 Redis 库存、orderNo 幂等回补真实库存、超时对账。
  */
 @ExtendWith(MockitoExtension.class)
 class SeckillOrderServiceTest {
@@ -50,12 +47,10 @@ class SeckillOrderServiceTest {
     private static final Long SKU_ID = 1001L;
 
     private static final String STOCK_KEY = "seckill:stock:100:1001";
-    private static final String ORDERED_KEY = "seckill:ordered:100:1001:9001";
     private static final String LIMIT_KEY = "seckill:limit:100:1001:9001";
 
     private static final String CANCEL_REASON = "用户取消";
 
-    /** 构造参数顺序：orderMapper, productFeignClient, redisTemplate */
     @Mock
     private SeckillOrderMapper orderMapper;
 
@@ -65,20 +60,35 @@ class SeckillOrderServiceTest {
     @Mock
     private StringRedisTemplate redisTemplate;
 
-    @Mock
-    private ValueOperations<String, String> valueOperations;
-
     @InjectMocks
     private SeckillOrderService seckillOrderService;
 
     // ==================== getUserOrder ====================
 
     @Test
-    void getUserOrderShouldDelegateToMapper() {
+    void getUserOrderShouldDelegateToMapperWhenStockDeducted() {
         SeckillOrder existing = order(ORDER_NO, SeckillOrder.PENDING, 1);
         when(orderMapper.findByUserAndActivity(USER_ID, ACTIVITY_ID)).thenReturn(existing);
 
         assertThat(seckillOrderService.getUserOrder(USER_ID, ACTIVITY_ID)).isSameAs(existing);
+    }
+
+    @Test
+    void getUserOrderShouldReturnNullWhenStockNotDeductedYet() {
+        // 真实库存未扣减完成前，绝不对外暴露可支付单号
+        SeckillOrder notDeducted = order(ORDER_NO, SeckillOrder.PENDING, 0);
+        when(orderMapper.findByUserAndActivity(USER_ID, ACTIVITY_ID)).thenReturn(notDeducted);
+
+        assertThat(seckillOrderService.getUserOrder(USER_ID, ACTIVITY_ID)).isNull();
+    }
+
+    @Test
+    void getUserOrderWithSkuIdShouldQueryByUserActivityAndSku() {
+        SeckillOrder skuOrder = order(ORDER_NO, SeckillOrder.PENDING, 1);
+        when(orderMapper.findByUserActivityAndSku(USER_ID, ACTIVITY_ID, SKU_ID)).thenReturn(skuOrder);
+
+        assertThat(seckillOrderService.getUserOrder(USER_ID, ACTIVITY_ID, SKU_ID)).isSameAs(skuOrder);
+        verify(orderMapper, never()).findByUserAndActivity(anyLong(), anyLong());
     }
 
     // ==================== getPayInfo ====================
@@ -93,6 +103,16 @@ class SeckillOrderServiceTest {
     }
 
     @Test
+    void getPayInfoShouldThrow3002WhenStockNotDeductedYet() {
+        SeckillOrder notDeducted = order(ORDER_NO, SeckillOrder.PENDING, 0);
+        when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(notDeducted);
+
+        assertThatThrownBy(() -> seckillOrderService.getPayInfo(ORDER_NO))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(ResultCode.ORDER_STATUS_ERROR.getCode()));
+    }
+
+    @Test
     void getPayInfoShouldMultiplyPriceByQuantityAndPassStatusThrough() {
         SeckillOrder order = order(ORDER_NO, SeckillOrder.PAID, 1);
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order);
@@ -101,7 +121,6 @@ class SeckillOrderServiceTest {
 
         assertThat(payInfo.getOrderNo()).isEqualTo(ORDER_NO);
         assertThat(payInfo.getUserId()).isEqualTo(USER_ID);
-        // 9.90 × 2 = 19.80，按单价 × 数量重算，不能只透传单价
         assertThat(payInfo.getPayAmount()).isEqualByComparingTo("19.80");
         assertThat(payInfo.getStatus()).isEqualTo(SeckillOrder.PAID);
     }
@@ -110,26 +129,57 @@ class SeckillOrderServiceTest {
 
     @Test
     void payShouldReturnDirectlyWhenConditionalUpdateSucceeds() {
-        when(orderMapper.markPaid(ORDER_NO)).thenReturn(1);
+        when(orderMapper.markPaid(ORDER_NO, "P1")).thenReturn(1);
 
-        seckillOrderService.pay(ORDER_NO);
+        seckillOrderService.pay(ORDER_NO, "P1");
 
-        // 条件更新成功说明 0→1 已落库，不必再查订单
         verify(orderMapper, never()).findByOrderNo(anyString());
         verifyNoInteractions(redisTemplate, productFeignClient);
     }
 
     @Test
-    void payShouldBeIdempotentWhenOrderAlreadyPaid() {
-        when(orderMapper.markPaid(ORDER_NO)).thenReturn(0);
+    void payShouldBeIdempotentWhenOrderAlreadyPaidBySamePayNo() {
+        SeckillOrder paid = order(ORDER_NO, SeckillOrder.PAID, 1);
+        paid.setPayNo("P1");
+        when(orderMapper.markPaid(ORDER_NO, "P1")).thenReturn(0);
+        when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(paid);
+
+        assertThatCode(() -> seckillOrderService.pay(ORDER_NO, "P1")).doesNotThrowAnyException();
+    }
+
+    @Test
+    void payShouldThrow3003ConflictWhenOrderAlreadyPaidByDifferentPayNo() {
+        SeckillOrder paid = order(ORDER_NO, SeckillOrder.PAID, 1);
+        paid.setPayNo("P1");
+        when(orderMapper.markPaid(ORDER_NO, "P2")).thenReturn(0);
+        when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(paid);
+
+        assertThatThrownBy(() -> seckillOrderService.pay(ORDER_NO, "P2"))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(ResultCode.ORDER_PAY_CONFLICT.getCode()));
+    }
+
+    @Test
+    void payShouldBeBackwardCompatibleWhenPayNoIsNullAndOrderPaidWithoutPayNo() {
+        when(orderMapper.markPaid(ORDER_NO, null)).thenReturn(0);
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PAID, 1));
 
         assertThatCode(() -> seckillOrderService.pay(ORDER_NO)).doesNotThrowAnyException();
     }
 
     @Test
+    void payShouldThrow3002WhenPendingButStockNotDeductedYet() {
+        when(orderMapper.markPaid(ORDER_NO, "P1")).thenReturn(0);
+        when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PENDING, 0));
+
+        assertThatThrownBy(() -> seckillOrderService.pay(ORDER_NO, "P1"))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(ResultCode.ORDER_STATUS_ERROR.getCode()));
+    }
+
+    @Test
     void payShouldThrow3002WhenOrderCanceled() {
-        when(orderMapper.markPaid(ORDER_NO)).thenReturn(0);
+        when(orderMapper.markPaid(ORDER_NO, null)).thenReturn(0);
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.CANCELED, 0));
 
         assertThatThrownBy(() -> seckillOrderService.pay(ORDER_NO))
@@ -139,7 +189,7 @@ class SeckillOrderServiceTest {
 
     @Test
     void payShouldThrow3002WhenOrderRefunded() {
-        when(orderMapper.markPaid(ORDER_NO)).thenReturn(0);
+        when(orderMapper.markPaid(ORDER_NO, null)).thenReturn(0);
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.REFUNDED, 1));
 
         assertThatThrownBy(() -> seckillOrderService.pay(ORDER_NO))
@@ -149,7 +199,7 @@ class SeckillOrderServiceTest {
 
     @Test
     void payShouldThrow3001WhenOrderNotFound() {
-        when(orderMapper.markPaid(ORDER_NO)).thenReturn(0);
+        when(orderMapper.markPaid(ORDER_NO, null)).thenReturn(0);
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(null);
 
         assertThatThrownBy(() -> seckillOrderService.pay(ORDER_NO))
@@ -177,7 +227,6 @@ class SeckillOrderServiceTest {
 
         assertThat(seckillOrderService.cancel(ORDER_NO, CANCEL_REASON)).isFalse();
 
-        // 非待支付不能改状态，更不能回补库存
         verify(orderMapper, never()).markCanceled(anyString(), anyString());
         verifyNoInteractions(redisTemplate, productFeignClient);
     }
@@ -189,41 +238,33 @@ class SeckillOrderServiceTest {
 
         assertThat(seckillOrderService.cancel(ORDER_NO, CANCEL_REASON)).isFalse();
 
-        // 条件更新失败说明订单已被并发处理，重复回补会多出库存
         verifyNoInteractions(redisTemplate, productFeignClient);
     }
 
     @Test
-    void cancelShouldCompensateRedisAndRestoreSkuWhenStockDeducted() {
+    void cancelShouldCompensateRedisAtomicallyAndRestoreSkuWithOrderNoWhenStockDeducted() {
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PENDING, 1));
         when(orderMapper.markCanceled(ORDER_NO, CANCEL_REASON)).thenReturn(1);
-        when(redisTemplate.hasKey(STOCK_KEY)).thenReturn(true);
-        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
 
         assertThat(seckillOrderService.cancel(ORDER_NO, CANCEL_REASON)).isTrue();
 
-        // Redis 库存 +1；不删除 ordered/limit 标记，与 uk_user_activity 唯一约束保持一致，防止重抢泄漏库存
-        verify(valueOperations).increment(STOCK_KEY);
-        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        // 原子 Lua 回补 Redis 库存；不删除 limit 标记
+        verify(redisTemplate).execute(eq(SeckillRedisScripts.RESTORE_STOCK_SCRIPT), eq(List.of(STOCK_KEY)), eq("2"));
         verify(redisTemplate, never()).delete(LIMIT_KEY);
-        // 真实库存确实扣过，需要按订单数量回补
-        verify(productFeignClient).restoreStock(SKU_ID, 2);
+        // 真实库存确实扣过，按订单号幂等回补
+        verify(productFeignClient).restoreStock(SKU_ID, 2, ORDER_NO);
     }
 
     @Test
     void cancelShouldNotRestoreSkuWhenStockWasNeverDeducted() {
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PENDING, 0));
         when(orderMapper.markCanceled(ORDER_NO, CANCEL_REASON)).thenReturn(1);
-        when(redisTemplate.hasKey(STOCK_KEY)).thenReturn(false);
 
         assertThat(seckillOrderService.cancel(ORDER_NO, CANCEL_REASON)).isTrue();
 
-        verify(redisTemplate, never()).delete(ORDERED_KEY);
+        verify(redisTemplate).execute(eq(SeckillRedisScripts.RESTORE_STOCK_SCRIPT), eq(List.of(STOCK_KEY)), eq("2"));
         verify(redisTemplate, never()).delete(LIMIT_KEY);
-        // stock key 已过期时不能回补，否则留下无 TTL 的脏 key
-        verify(redisTemplate, never()).opsForValue();
-        // 没扣过真实库存，不能凭空加回去
-        verify(productFeignClient, never()).restoreStock(anyLong(), anyInt());
+        verify(productFeignClient, never()).restoreStock(anyLong(), anyInt(), anyString());
     }
 
     // ==================== cancelAfterStockDeductFailed ====================
@@ -232,17 +273,12 @@ class SeckillOrderServiceTest {
     void cancelAfterStockDeductFailedShouldCancelAndCompensateRedisOnly() {
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PENDING, 1));
         when(orderMapper.markCanceled(ORDER_NO, "真实库存扣减失败")).thenReturn(1);
-        when(redisTemplate.hasKey(STOCK_KEY)).thenReturn(true);
-        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
 
         seckillOrderService.cancelAfterStockDeductFailed(ORDER_NO);
 
         verify(orderMapper).markCanceled(ORDER_NO, "真实库存扣减失败");
-        verify(valueOperations).increment(STOCK_KEY);
-        verify(redisTemplate, never()).delete(ORDERED_KEY);
-        verify(redisTemplate, never()).delete(LIMIT_KEY);
-        // 真实库存从未扣成功：即使订单标记为已扣，也不能调用 restoreStock
-        verify(productFeignClient, never()).restoreStock(anyLong(), anyInt());
+        verify(redisTemplate).execute(eq(SeckillRedisScripts.RESTORE_STOCK_SCRIPT), eq(List.of(STOCK_KEY)), eq("2"));
+        verify(productFeignClient, never()).restoreStock(anyLong(), anyInt(), anyString());
     }
 
     @Test
@@ -268,32 +304,25 @@ class SeckillOrderServiceTest {
     }
 
     @Test
-    void refundShouldCompensateRedisAndRestoreSkuWhenStockDeducted() {
+    void refundShouldCompensateRedisAtomicallyAndRestoreSkuWithOrderNoWhenStockDeducted() {
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PAID, 1));
         when(orderMapper.markRefunded(ORDER_NO)).thenReturn(1);
-        when(redisTemplate.hasKey(STOCK_KEY)).thenReturn(true);
-        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
 
         seckillOrderService.refund(ORDER_NO);
 
-        verify(valueOperations).increment(STOCK_KEY);
-        verify(redisTemplate, never()).delete(ORDERED_KEY);
-        verify(redisTemplate, never()).delete(LIMIT_KEY);
-        verify(productFeignClient).restoreStock(SKU_ID, 2);
+        verify(redisTemplate).execute(eq(SeckillRedisScripts.RESTORE_STOCK_SCRIPT), eq(List.of(STOCK_KEY)), eq("2"));
+        verify(productFeignClient).restoreStock(SKU_ID, 2, ORDER_NO);
     }
 
     @Test
     void refundShouldNotRestoreSkuWhenStockWasNeverDeducted() {
         when(orderMapper.findByOrderNo(ORDER_NO)).thenReturn(order(ORDER_NO, SeckillOrder.PAID, 0));
         when(orderMapper.markRefunded(ORDER_NO)).thenReturn(1);
-        when(redisTemplate.hasKey(STOCK_KEY)).thenReturn(false);
 
         seckillOrderService.refund(ORDER_NO);
 
-        verify(redisTemplate, never()).delete(ORDERED_KEY);
-        verify(redisTemplate, never()).delete(LIMIT_KEY);
-        verify(redisTemplate, never()).opsForValue();
-        verify(productFeignClient, never()).restoreStock(anyLong(), anyInt());
+        verify(redisTemplate).execute(eq(SeckillRedisScripts.RESTORE_STOCK_SCRIPT), eq(List.of(STOCK_KEY)), eq("2"));
+        verify(productFeignClient, never()).restoreStock(anyLong(), anyInt(), anyString());
     }
 
     @Test
@@ -341,21 +370,16 @@ class SeckillOrderServiceTest {
         when(orderMapper.findByOrderNo("S-EXPIRED")).thenReturn(expired);
         when(orderMapper.findByOrderNo("S-STUCK")).thenReturn(stuck);
         when(orderMapper.markCanceled(anyString(), anyString())).thenReturn(1);
-        when(redisTemplate.hasKey(anyString())).thenReturn(true);
-        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
 
         seckillOrderService.reconcile();
 
-        // reconcileBatchSize 未被 @InjectMocks 注入（=0），只用 anyInt() 断言两轮查询都执行
         verify(orderMapper).findExpiredPending(anyInt());
         verify(orderMapper).findStuckWithoutDeduction(anyInt());
-        // 超时单走 cancel；建单后一直没扣真实库存的单走 cancelAfterStockDeductFailed
         verify(orderMapper).markCanceled("S-EXPIRED", "支付超时，系统自动取消");
         verify(orderMapper).markCanceled("S-STUCK", "真实库存扣减失败");
-        // 前者 stock_deducted=1 需要回补真实库存，后者从未扣成功只回补 Redis
-        verify(productFeignClient).restoreStock(2001L, 1);
-        verify(productFeignClient, never()).restoreStock(3001L, 1);
-        verify(valueOperations, times(2)).increment(anyString());
+        verify(productFeignClient).restoreStock(2001L, 1, "S-EXPIRED");
+        verify(productFeignClient, never()).restoreStock(3001L, 1, "S-STUCK");
+        verify(redisTemplate, times(2)).execute(eq(SeckillRedisScripts.RESTORE_STOCK_SCRIPT), anyList(), eq("1"));
     }
 
     // ==================== 测试数据 ====================

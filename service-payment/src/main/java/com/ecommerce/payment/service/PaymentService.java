@@ -4,6 +4,7 @@ import cn.hutool.core.lang.Snowflake;
 import cn.hutool.core.util.IdUtil;
 import com.ecommerce.common.BusinessException;
 import com.ecommerce.common.Result;
+import com.ecommerce.common.ResultCode;
 import com.ecommerce.payment.config.PayConfig;
 import com.ecommerce.payment.dto.OrderPayInfoDTO;
 import com.ecommerce.payment.dto.PayRequest;
@@ -13,9 +14,11 @@ import com.ecommerce.payment.entity.PayRecord;
 import com.ecommerce.payment.feign.OrderFeignClient;
 import com.ecommerce.payment.feign.SeckillFeignClient;
 import com.ecommerce.payment.mapper.PayRecordMapper;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
@@ -44,14 +47,35 @@ public class PaymentService {
     public static final int SOURCE_ORDER = 0;
     public static final int SOURCE_SECKILL = 1;
 
-    private static final Snowflake SNOWFLAKE = IdUtil.getSnowflake(1, 3);
     private static final String TRADE_SUCCESS = "TRADE_SUCCESS";
+
+    @Value("${snowflake.worker-id:${SNOWFLAKE_WORKER_ID:1}}")
+    private long workerId = 1L;
+
+    @Value("${snowflake.datacenter-id:${SNOWFLAKE_DATACENTER_ID:3}}")
+    private long datacenterId = 3L;
+
+    private volatile Snowflake snowflake;
 
     private final PayConfig payConfig;
     private final PayRecordMapper payRecordMapper;
     private final OrderFeignClient orderFeignClient;
     private final SeckillFeignClient seckillFeignClient;
     private final RocketMQTemplate rocketMQTemplate;
+
+    @PostConstruct
+    public void initSnowflake() {
+        this.snowflake = IdUtil.getSnowflake(workerId, datacenterId);
+    }
+
+    private Snowflake snowflake() {
+        Snowflake current = this.snowflake;
+        if (current == null) {
+            current = IdUtil.getSnowflake(workerId, datacenterId);
+            this.snowflake = current;
+        }
+        return current;
+    }
 
     /** 统一两种订单来源的视图 */
     private record ResolvedOrder(int source, String orderNo, Long userId,
@@ -71,7 +95,7 @@ public class PaymentService {
         validateOrder(order, request, userId);
 
         BigDecimal amount = order.payAmount().setScale(2, RoundingMode.HALF_UP);
-        String payNo = String.valueOf(SNOWFLAKE.nextId());
+        String payNo = String.valueOf(snowflake().nextId());
 
         PayRecord record = new PayRecord();
         record.setPayNo(payNo);
@@ -135,6 +159,11 @@ public class PaymentService {
                 return new ResolvedOrder(SOURCE_SECKILL, dto.getOrderNo(), dto.getUserId(),
                         dto.getPayAmount(), dto.getStatus());
             }
+            if (result != null && result.getCode() == ResultCode.ORDER_STATUS_ERROR.getCode()) {
+                throw new BusinessException(result.getCode(), result.getMsg());
+            }
+        } catch (BusinessException e) {
+            throw e;
         } catch (Exception e) {
             serviceUnavailable = true;
             log.warn("查询秒杀订单失败: orderNo={}", orderNo, e);
@@ -221,58 +250,99 @@ public class PaymentService {
      *
      * <p>三种结果：
      * <ul>
-     *   <li>订单更新成功 → 正常；</li>
-     *   <li>订单状态冲突（如已取消）→ 自动退款，避免「收了钱没订单」；</li>
-     *   <li>网络异常 → 发 MQ 补偿，由消费者重试。</li>
+     *   <li>订单更新成功（含同一 payNo 幂等重试）→ 正常；</li>
+     *   <li>订单业务冲突（已取消 / 未扣库 / 已由其他 payNo 支付 / 不存在）→ 自动退款，避免「收了钱没订单」或双扣；</li>
+     *   <li>网络异常 / 下游 5xx → 发 MQ 补偿（携带 source:orderNo:payNo），由消费者重试。</li>
      * </ul>
      */
     private void notifyAfterPaid(PayRecord record) {
         int source = record.getOrderSource() == null ? SOURCE_ORDER : record.getOrderSource();
         try {
-            boolean paid = paySource(source, record.getOrderNo());
-            if (paid) {
-                log.info("订单支付状态已更新: orderNo={}, source={}", record.getOrderNo(), source);
+            Result<Void> result = paySource(source, record.getOrderNo(), record.getPayNo());
+            if (result != null && result.getCode() == 200) {
+                log.info("订单支付状态已更新: orderNo={}, payNo={}, source={}",
+                        record.getOrderNo(), record.getPayNo(), source);
                 return;
             }
-            log.error("支付成功但订单状态冲突，触发自动退款: orderNo={}, source={}", record.getOrderNo(), source);
-            refundAfterConflict(record);
+            if (isPayConflict(result)) {
+                log.error("支付成功但订单状态/支付冲突，触发自动退款: orderNo={}, payNo={}, source={}, result={}",
+                        record.getOrderNo(), record.getPayNo(), source, result);
+                refundAfterConflict(record);
+                return;
+            }
+            log.error("通知订单服务返回非预期错误，发送 MQ 补偿: orderNo={}, payNo={}, source={}, result={}",
+                    record.getOrderNo(), record.getPayNo(), source, result);
+            sendCompensation(source, record.getOrderNo(), record.getPayNo());
         } catch (Exception e) {
-            log.error("通知订单服务失败，发送 MQ 补偿: orderNo={}, source={}", record.getOrderNo(), source, e);
-            sendCompensation(source, record.getOrderNo());
+            log.error("通知订单服务失败，发送 MQ 补偿: orderNo={}, payNo={}, source={}",
+                    record.getOrderNo(), record.getPayNo(), source, e);
+            sendCompensation(source, record.getOrderNo(), record.getPayNo());
         }
     }
 
-    private boolean paySource(int source, String orderNo) {
-        Result<Void> result = source == SOURCE_SECKILL
-                ? seckillFeignClient.payByOrderNo(orderNo)
-                : orderFeignClient.payByOrderNo(orderNo);
-        return result != null && result.getCode() == 200;
+    private Result<Void> paySource(int source, String orderNo, String payNo) {
+        return source == SOURCE_SECKILL
+                ? seckillFeignClient.payByOrderNo(orderNo, payNo)
+                : orderFeignClient.payByOrderNo(orderNo, payNo);
+    }
+
+    /**
+     * 判断下游支付回写返回是否属于不可重试的业务冲突（需要直接退款而非无限重投）。
+     */
+    public static boolean isPayConflict(Result<?> result) {
+        if (result == null) {
+            return false;
+        }
+        int code = result.getCode();
+        return code == ResultCode.ORDER_STATUS_ERROR.getCode()
+                || code == ResultCode.ORDER_PAY_CONFLICT.getCode()
+                || code == ResultCode.ORDER_NOT_FOUND.getCode();
     }
 
     /**
      * 订单状态冲突时的自动退款（如订单已超时取消、或同一订单重复发起支付导致第二笔冲突）。
      *
      * <p>注意：此处<b>不能</b>调用下游 {@code refundSource}——冲突意味着订单并未被本笔支付置为「已支付」
-     * （例如原本就是已取消态、库存早已回补），调下游退款只会因状态机拒绝而失败，
-     * 反而导致支付流水永远卡在 status=1。正确做法是仅退回支付侧资金并把本条支付流水置为已退款(3)。
+     * （例如原本就是已取消态、库存早已回补，或已被另一笔支付单支付成功），调下游退款只会误退有效订单或因状态机拒绝而失败。
+     * 正确做法是仅退回本笔支付侧资金并把本条支付流水置为已退款(3)。
      */
     private void refundAfterConflict(PayRecord record) {
+        refundAfterConflict(record.getPayNo(), record.getOrderNo());
+    }
+
+    /**
+     * 按 payNo 执行支付冲突自动退款（同时供 {@link PaymentSuccessConsumer} 在 MQ 补偿遇到业务冲突时调用）。
+     */
+    public void refundAfterConflict(String payNo, String orderNo) {
+        String targetPayNo = (payNo == null || payNo.isBlank()) ? null : payNo.trim();
+        if (targetPayNo == null) {
+            // 兼容旧版两段式 MQ 消息（无 payNo）：查找该订单可退款的已支付流水
+            PayRecord fallback = payRecordMapper.findByOrderNo(orderNo);
+            if (fallback == null || !Integer.valueOf(1).equals(fallback.getStatus())) {
+                log.warn("支付冲突自动退款跳过（未找到可退款流水）: orderNo={}", orderNo);
+                return;
+            }
+            targetPayNo = fallback.getPayNo();
+        }
         try {
             // 模拟模式直接标记支付流水已退款；接入真实支付渠道时在此先调渠道原路退款接口
-            int refunded = payRecordMapper.markRefunded(record.getPayNo());
+            int refunded = payRecordMapper.markRefunded(targetPayNo);
             log.info("支付冲突自动退款完成: payNo={}, orderNo={}, updated={}",
-                    record.getPayNo(), record.getOrderNo(), refunded);
+                    targetPayNo, orderNo, refunded);
         } catch (Exception e) {
             log.error("支付冲突自动退款失败，需人工介入: payNo={}, orderNo={}",
-                    record.getPayNo(), record.getOrderNo(), e);
+                    targetPayNo, orderNo, e);
         }
     }
 
-    private void sendCompensation(int source, String orderNo) {
+    private void sendCompensation(int source, String orderNo, String payNo) {
         try {
-            rocketMQTemplate.syncSend("payment-success-topic", source + ":" + orderNo);
+            String payload = (payNo == null || payNo.isBlank())
+                    ? source + ":" + orderNo
+                    : source + ":" + orderNo + ":" + payNo;
+            rocketMQTemplate.syncSend("payment-success-topic", payload);
         } catch (Exception mqErr) {
-            log.error("MQ 补偿消息发送失败: orderNo={}", orderNo, mqErr);
+            log.error("MQ 补偿消息发送失败: orderNo={}, payNo={}", orderNo, payNo, mqErr);
         }
     }
 

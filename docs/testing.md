@@ -17,7 +17,7 @@
 
 > 网关白名单见 `gateway/src/main/resources/application.yml` 的 `gateway.auth.whitelist`。
 > 白名单里只有：注册/登录/刷新、商品前台只读、秒杀活动与库存查询、支付回调、actuator。
-> `/api/product/internal/**` 故意不在白名单——内部接口只给服务间 Feign 直连用。
+> 内部接口已统一迁至 `/internal/**`（包括商品服务 `/internal/product/**`），网关对含 `/internal/` 的路径硬拒绝 403 并无条件剥离 `X-Internal-Token` 头。
 
 ### 1.1 白名单接口匿名可访问 → 200
 
@@ -42,15 +42,14 @@ curl -s -X POST http://localhost:8080/api/seckill -H "Content-Type: application/
 ```
 返回 `{"code":401,"msg":"未登录","data":null}`。
 
-### 1.3 内部接口不会被匿名放行 → 401
+### 1.3 内部接口不会被外部访问 → 403（网关硬拦截）
 
 ```cmd
-curl -s http://localhost:8080/api/product/internal/sku/1
+curl -s http://localhost:8080/internal/product/sku/1
 ```
 
-即使带上普通用户 token 也应 401：内部接口要求 `X-Internal-Token`（服务间共享密钥），
-网关不路由 `/internal/**`，商品服务的 `/api/product/internal/**` 也由 `InternalApiKeyFilter` 拦截。
-缺头/错头都返回 `{"code":401,"msg":"内部接口鉴权失败"}`。
+即使带上普通用户 token 或伪造 `X-Internal-Token` 头，经由网关访问任何含 `/internal/` 的路径都会被 `GatewayAuthFilter` 硬拒绝返回 403；
+内网直连服务端口访问 `/internal/**` 时，则由 `InternalApiKeyFilter` 校验服务间共享密钥 `X-Internal-Token`，缺头/错头返回 `{"code":401,"msg":"内部接口鉴权失败"}`。
 
 ### 1.4 refresh token 不能当 access 用 → 401
 
@@ -325,10 +324,10 @@ UPDATE db_seckill.t_seckill_order SET expire_time = DATE_SUB(NOW(), INTERVAL 1 M
 
 ### 重复测试注意事项
 
-> ⚠️ 秒杀成功后 Redis 会写入 `seckill:ordered:{activityId}:{skuId}:{userId}`（30 分钟 TTL）和 `seckill:limit:{...}`（活动时长 TTL）。**跨轮次重复实测前必须清理**，否则同一用户会一直命中"请勿重复下单"：
+> ⚠️ 秒杀成功后 Redis 会写入 `seckill:limit:{activityId}:{skuId}:{userId}`（活动时长 TTL，唯一限购事实源）。**跨轮次重复实测前必须清理**，否则同一用户会一直命中"请勿重复下单"：
 
 ```bash
-docker exec ecommerce-redis redis-cli DEL "seckill:ordered:1:1:2" "seckill:limit:1:1:2"   # 2 = alice 的 userId
+docker exec ecommerce-redis redis-cli DEL "seckill:limit:1:1:2"   # 2 = alice 的 userId
 ```
 
 同时清理 DB 里的秒杀订单与普通订单，保证从零重测：

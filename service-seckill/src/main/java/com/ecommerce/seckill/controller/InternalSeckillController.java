@@ -23,8 +23,9 @@ public class InternalSeckillController {
     }
 
     @PostMapping("/orders/{orderNo}/pay")
-    public Result<Void> pay(@PathVariable("orderNo") String orderNo) {
-        seckillOrderService.pay(orderNo);
+    public Result<Void> pay(@PathVariable("orderNo") String orderNo,
+                            @RequestParam(value = "payNo", required = false) String payNo) {
+        seckillOrderService.pay(orderNo, payNo);
         return Result.success();
     }
 

@@ -1,5 +1,6 @@
 package com.ecommerce.seckill.service;
 
+import com.ecommerce.seckill.config.SeckillRedisScripts;
 import com.ecommerce.seckill.entity.SeckillOutbox;
 import com.ecommerce.seckill.mapper.SeckillOutboxMapper;
 import lombok.RequiredArgsConstructor;
@@ -11,6 +12,7 @@ import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
@@ -18,17 +20,17 @@ import java.util.UUID;
  * 本地消息表投递器。
  *
  * 秒杀请求只负责把消息写进 t_seckill_outbox（与 Redis 扣减同一个请求内完成），
- * 这里每 200ms 跑一轮「抢占 + 租约」的投递：
+ * 这里每 200ms 跑一轮「SKIP LOCKED 抢占 + 租约 + 连续失败熔断」投递：
  *  1. releaseExpired：把租约过期仍停在 status=3 的消息放回 status=0（持有者崩溃/卡死兜底）；
- *  2. claimPending：在数据库层原子地把一批 status=0 抢成 status=3 并写上本实例 ID 与租约，
- *     并发实例只会有一个抢到同一行，因此不会重复投递；
+ *  2. outboxClaimer.claimPending：事务内 {@code FOR UPDATE SKIP LOCKED} + {@code UPDATE WHERE id IN (...)}
+ *     抢成 status=3 并写上本实例 ID 与租约，多实例零锁争用；
  *  3. findClaimed：只查 status=3 且 claimed_by=本实例 的消息；
  *  4. 逐条 syncSend：
- *     - 成功 → status=1，清空 claimed_by/lease_until；
+ *     - 成功 → status=1，清空 claimed_by/lease_until，重置连续失败计数；
  *     - 失败 → retry_count+1，未到 max-retry 放回 status=0 下一轮重试；
- *              达到上限 → status=2，并回补 Redis 库存 + 清除该用户的限购/已购标记（幂等补偿）。
- *
- * 互斥完全由数据库的行锁和租约保证，没有任何 JVM 内 synchronized —— 那种锁跨实例无效。
+ *              达到上限 → status=2，通过原子 Lua 回补 Redis 库存并回滚限购计数；
+ *     - 单批连续发送失败达到熔断阈值 → 立即停止本轮发送并提前释放剩余未发消息租约，
+ *       避免 MQ 故障时整批长时间卡死耗尽租约或无谓消耗 retry_count。
  */
 @Slf4j
 @Component
@@ -37,10 +39,10 @@ public class SeckillOutboxPublisher {
 
     private static final String TOPIC = "seckill-order-topic";
     private static final String STOCK_PREFIX = "seckill:stock:";
-    private static final String ORDERED_PREFIX = "seckill:ordered:";
     private static final String LIMIT_PREFIX = "seckill:limit:";
 
     private final SeckillOutboxMapper outboxMapper;
+    private final SeckillOutboxClaimer outboxClaimer;
     private final RocketMQTemplate rocketMQTemplate;
     private final StringRedisTemplate redisTemplate;
 
@@ -51,17 +53,21 @@ public class SeckillOutboxPublisher {
     private final String instanceId = UUID.randomUUID().toString();
 
     @Value("${seckill.outbox.enabled:true}")
-    private boolean enabled;
+    private boolean enabled = true;
 
     @Value("${seckill.outbox.batch-size:200}")
-    private int batchSize;
+    private int batchSize = 200;
 
     @Value("${seckill.outbox.max-retry:10}")
-    private int maxRetry;
+    private int maxRetry = 10;
 
     /** 租约时长（秒）：应大于一批消息的正常投递耗时，否则会被其他实例提前回收造成重复投递 */
     @Value("${seckill.outbox.lease-seconds:30}")
-    private int leaseSeconds;
+    private int leaseSeconds = 30;
+
+    /** 单批连续发送失败熔断阈值：达到后提前释放本批剩余未发消息租约并终止本轮 */
+    @Value("${seckill.outbox.circuit-breaker-threshold:5}")
+    private int circuitBreakerThreshold = 5;
 
     @Scheduled(fixedDelayString = "${seckill.outbox.delay-ms:200}")
     public void publishPending() {
@@ -70,27 +76,42 @@ public class SeckillOutboxPublisher {
         }
         // 1. 先回收租约过期的消息，避免旧实例崩溃后消息永久卡在「投递中」
         int released = outboxMapper.releaseExpired();
-        // 2. 数据库层原子抢占：并发实例只可能有一个把同一行从 0 改成 3
-        int claimed = outboxMapper.claimPending(instanceId, batchSize, leaseSeconds);
+        // 2. MySQL 8 SKIP LOCKED 事务内抢占，避免多实例锁竞争
+        int claimed = outboxClaimer.claimPending(instanceId, batchSize, leaseSeconds);
         // 3. 只处理挂在本实例名下的消息
         List<SeckillOutbox> batch = outboxMapper.findClaimed(instanceId);
         if (batch.isEmpty()) {
-            // 空闲轮次每 200ms 一次，用 debug 避免刷屏；有过抢占则说明下面会打 info
             log.debug("[outbox] instanceId={} released={} claimed={} 本轮无待投递消息",
                     instanceId, released, claimed);
             return;
         }
         int sent = 0;
         int failed = 0;
-        for (SeckillOutbox msg : batch) {
+        int consecutiveFailures = 0;
+        int releasedEarly = 0;
+        int threshold = circuitBreakerThreshold <= 0 ? 5 : circuitBreakerThreshold;
+
+        for (int i = 0; i < batch.size(); i++) {
+            SeckillOutbox msg = batch.get(i);
             if (send(msg)) {
                 sent++;
+                consecutiveFailures = 0;
             } else {
                 failed++;
+                consecutiveFailures++;
+                if (consecutiveFailures >= threshold && i + 1 < batch.size()) {
+                    List<Long> remainingIds = batch.subList(i + 1, batch.size()).stream()
+                            .map(SeckillOutbox::getId)
+                            .toList();
+                    releasedEarly = outboxMapper.releaseClaimedByIds(remainingIds, instanceId);
+                    log.warn("[outbox] instanceId={} 连续失败 {} 次触发单批熔断，提前释放未发租约 {} 条（目标 {} 条）",
+                            instanceId, consecutiveFailures, releasedEarly, remainingIds.size());
+                    break;
+                }
             }
         }
-        log.info("[outbox] instanceId={} released={} claimed={} batch={} sent={} failed={}",
-                instanceId, released, claimed, batch.size(), sent, failed);
+        log.info("[outbox] instanceId={} released={} claimed={} batch={} sent={} failed={} releasedEarly={}",
+                instanceId, released, claimed, batch.size(), sent, failed, releasedEarly);
     }
 
     /** @return true=投递成功 */
@@ -127,14 +148,13 @@ public class SeckillOutboxPublisher {
         }
     }
 
-    /** 回补：Redis 库存仍在有效期内时 +1，并清掉该用户的已购/限购标记（尚未建单，允许重抢） */
+    /** 原子回补：Redis 库存仍在有效期内时 +1，并回滚该用户的限购计数（尚未建单，允许重抢） */
     private void compensate(SeckillOutbox msg) {
         String stockKey = STOCK_PREFIX + msg.getActivityId() + ":" + msg.getSkuId();
-        String suffix = msg.getActivityId() + ":" + msg.getSkuId() + ":" + msg.getUserId();
-        if (Boolean.TRUE.equals(redisTemplate.hasKey(stockKey))) {
-            redisTemplate.opsForValue().increment(stockKey);
-        }
-        redisTemplate.delete(ORDERED_PREFIX + suffix);
-        redisTemplate.delete(LIMIT_PREFIX + suffix);
+        String limitKey = LIMIT_PREFIX + msg.getActivityId() + ":" + msg.getSkuId() + ":" + msg.getUserId();
+        redisTemplate.execute(SeckillRedisScripts.RESTORE_STOCK_SCRIPT,
+                Collections.singletonList(stockKey), "1");
+        redisTemplate.execute(SeckillRedisScripts.ROLLBACK_LIMIT_SCRIPT,
+                Collections.singletonList(limitKey), "1");
     }
 }

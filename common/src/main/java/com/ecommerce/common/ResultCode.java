@@ -30,6 +30,7 @@ public enum ResultCode {
     // 订单模块
     ORDER_NOT_FOUND(3001, "订单不存在"),
     ORDER_STATUS_ERROR(3002, "订单状态异常"),
+    ORDER_PAY_CONFLICT(3003, "订单支付冲突"),
 
     // 秒杀模块
     SECKILL_NOT_START(4001, "秒杀未开始"),

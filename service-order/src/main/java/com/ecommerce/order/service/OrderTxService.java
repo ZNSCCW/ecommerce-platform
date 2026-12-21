@@ -69,6 +69,51 @@ public class OrderTxService {
         return true;
     }
 
+    /**
+     * 支付成功：0→1 并记录 pay_no。
+     * <ul>
+     *   <li>已由同一 payNo 支付 → 幂等返回；</li>
+     *   <li>已由其他 payNo 支付 → 抛 {@link ResultCode#ORDER_PAY_CONFLICT}，触发支付侧自动退款；</li>
+     *   <li>已取消/非待支付 → 抛 {@link ResultCode#ORDER_STATUS_ERROR}，触发支付侧自动退款。</li>
+     * </ul>
+     */
+    @Transactional
+    public void markPaid(Long orderId, String payNo) {
+        Order order = orderMapper.selectById(orderId);
+        if (order == null) {
+            throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
+        }
+        String normalizedPayNo = (payNo == null || payNo.isBlank()) ? null : payNo.trim();
+        if (Integer.valueOf(OrderStateMachine.PAID).equals(order.getStatus())) {
+            handleAlreadyPaid(order, normalizedPayNo);
+            return;
+        }
+        if (!OrderStateMachine.canTransit(order.getStatus(), OrderStateMachine.PAID)) {
+            throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
+        }
+        int updated = orderMapper.markPaid(orderId, normalizedPayNo);
+        if (updated > 0) {
+            return;
+        }
+        Order latest = orderMapper.selectById(orderId);
+        if (latest != null && Integer.valueOf(OrderStateMachine.PAID).equals(latest.getStatus())) {
+            handleAlreadyPaid(latest, normalizedPayNo);
+            return;
+        }
+        throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
+    }
+
+    private void handleAlreadyPaid(Order order, String normalizedPayNo) {
+        if (normalizedPayNo != null) {
+            if (normalizedPayNo.equals(order.getPayNo())) {
+                return;
+            }
+            throw new BusinessException(ResultCode.ORDER_PAY_CONFLICT.getCode(), "订单已由其他支付单支付");
+        }
+        // 未传 payNo 时保持原状态机语义，防止未知重复支付静默通过
+        throw new BusinessException(ResultCode.ORDER_STATUS_ERROR);
+    }
+
     /** 状态流转（支付/发货/完成），带乐观校验与状态机约束 */
     @Transactional
     public void updateStatus(Long orderId, Integer targetStatus) {

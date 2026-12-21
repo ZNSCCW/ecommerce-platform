@@ -16,9 +16,11 @@ import com.ecommerce.order.entity.OrderItem;
 import com.ecommerce.order.feign.ProductFeignClient;
 import com.ecommerce.order.mapper.OrderItemMapper;
 import com.ecommerce.order.mapper.OrderMapper;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
@@ -49,18 +51,38 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class OrderService {
 
-    private static final Snowflake SNOWFLAKE = IdUtil.getSnowflake(1, 1);
-
     /** RocketMQ 延迟等级 16 = 30 分钟 */
     private static final int DELAY_LEVEL_30MIN = 16;
     private static final long DELAY_SEND_TIMEOUT_MS = 3_000L;
     private static final long ORDER_EXPIRE_MINUTES = 30L;
+
+    @Value("${snowflake.worker-id:${SNOWFLAKE_WORKER_ID:1}}")
+    private long workerId = 1L;
+
+    @Value("${snowflake.datacenter-id:${SNOWFLAKE_DATACENTER_ID:1}}")
+    private long datacenterId = 1L;
+
+    private volatile Snowflake snowflake;
 
     private final OrderMapper orderMapper;
     private final OrderItemMapper orderItemMapper;
     private final ProductFeignClient productFeignClient;
     private final RocketMQTemplate rocketMQTemplate;
     private final OrderTxService orderTxService;
+
+    @PostConstruct
+    public void initSnowflake() {
+        this.snowflake = IdUtil.getSnowflake(workerId, datacenterId);
+    }
+
+    private Snowflake snowflake() {
+        Snowflake current = this.snowflake;
+        if (current == null) {
+            current = IdUtil.getSnowflake(workerId, datacenterId);
+            this.snowflake = current;
+        }
+        return current;
+    }
 
     // ==================== 下单 ====================
 
@@ -163,7 +185,7 @@ public class OrderService {
 
     private Order buildOrder(Long userId, BigDecimal total, String remark, String idempotencyKey) {
         Order order = new Order();
-        order.setOrderNo(String.valueOf(SNOWFLAKE.nextId()));
+        order.setOrderNo(String.valueOf(snowflake().nextId()));
         order.setUserId(userId);
         order.setStatus(OrderStateMachine.PENDING);
         order.setExpireTime(LocalDateTime.now().plusMinutes(ORDER_EXPIRE_MINUTES));
@@ -231,13 +253,18 @@ public class OrderService {
         restoreStockByOrder(orderId);
     }
 
-    /** 支付回调：按订单号更新为已支付，状态机不合法（已取消/已完成）会抛业务异常 */
+    /** 支付回调：按订单号更新为已支付（向后兼容未传 payNo 的调用） */
     public void payByOrderNo(String orderNo) {
+        payByOrderNo(orderNo, null);
+    }
+
+    /** 支付回调：按订单号+支付流水号更新为已支付；同 payNo 幂等，异 payNo/非待支付抛业务冲突 */
+    public void payByOrderNo(String orderNo, String payNo) {
         Order order = orderMapper.findByOrderNo(orderNo);
         if (order == null) {
             throw new BusinessException(ResultCode.ORDER_NOT_FOUND);
         }
-        orderTxService.updateStatus(order.getId(), OrderStateMachine.PAID);
+        orderTxService.markPaid(order.getId(), payNo);
     }
 
     public OrderPayInfoVO getPayInfo(String orderNo) {

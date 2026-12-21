@@ -18,7 +18,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 public interface OrderFeignClient {
 
     @PostMapping("/pay-by-order-no")
-    Result<Void> payByOrderNo(@RequestParam("orderNo") String orderNo);
+    Result<Void> payByOrderNo(@RequestParam("orderNo") String orderNo,
+                              @RequestParam(value = "payNo", required = false) String payNo);
 
     /** 支付前校验订单归属、金额与状态 */
     @GetMapping("/by-no/{orderNo}")

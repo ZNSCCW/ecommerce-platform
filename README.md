@@ -190,7 +190,8 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 ```
 
 > **部署前必须改的配置**：`JWT_SECRET`（Token 签名密钥）、`INTERNAL_API_KEY`（服务间内部接口密钥）、
-> 各服务 `application.yml` 里的 MySQL 口令。三者都有开发默认值，直接用等于没设防。
+> `PAY_MOCK_SECRET`（模拟支付回调 HMAC 签名密钥，正式集成支付宝后移除）、以及各服务 `application.yml` 里的 MySQL 口令。
+> 四者都有开发默认值，直接用等于没设防。多实例部署时还需分别配置 `SNOWFLAKE_WORKER_ID` / `SNOWFLAKE_DATACENTER_ID`。
 
 ### 4. 验证
 
@@ -245,7 +246,7 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
 | 方法 | 路径 | 说明 | 需登录 |
 |------|------|------|--------|
 | POST | `/api/seckill` | 秒杀下单 | ✅ |
-| GET | `/api/seckill/order/{activityId}` | 查询我的秒杀订单（获取 orderNo 支付） | ✅ |
+| GET | `/api/seckill/order/{activityId}` | 查询我的秒杀订单（支持可选 `?skuId=` 精确查单，扣真库完成后返回 orderNo） | ✅ |
 | GET | `/api/seckill/activities` | 秒杀活动列表 | ❌ |
 | GET | `/api/seckill/stock/{activityId}/{skuId}` | 实时库存 | ❌ |
 | POST | `/api/seckill/warm-up/{activityId}` | 预热库存 | ✅ |
@@ -292,23 +293,27 @@ java -jar ecommerce-platform/service-payment/target/service-payment-1.0.0.jar
     → 已支付退款：1→3，回补库存
 ```
 
-- 真实库存扣减结果用 `stock_deducted` 落库，消费重试不会重复扣；
-- 扣减返回失败（非异常）立即取消订单 + 回补 Redis，消息 ack，不再进 DLQ；
-- 重试耗尽/延迟消息丢失的订单，由 `@Scheduled` 对账任务按 `expire_time`、`created_at` 兜底。
+- 真实库存扣减结果用 `stock_deducted` 落库，且商品侧新增 `t_stock_log(order_no, sku_id, op_type)` 唯一索引流水表实现扣减/回补幂等；
+- `getUserOrder` / `getPayInfo` / `markPaid` 均强校验 `stock_deducted = 1`（扣真库完成前不可支付），消费端若因对账/超时取消导致 `markStockDeducted` 返回 0 则立即反向 `restoreStock`；
+- 普通单与秒杀单均落库 `pay_no`：同一 `pay_no` 重试幂等返回 200，不同 `pay_no` 重复支付或订单已取消返回明确冲突码（`3002/3003`），支付侧与 `PaymentSuccessConsumer` 均直接触发 `refundAfterConflict` 自动退款并正常 ACK；
+- 扣减返回失败（非异常）立即取消订单 + 原子 Lua 回补 Redis，消息 ack，不再进 DLQ；
+- 重试耗尽/延迟消息丢失的订单，由独立多线程 `TaskScheduler` 的 `@Scheduled` 对账任务按 `expire_time`、`created_at` 兜底。
 
-### 本地消息表多实例投递（V3）
+### 本地消息表多实例投递（V3 / V4）
 
 ```
-claimPending  : UPDATE ... SET status=3, claimed_by=实例ID, lease_until=NOW()+30s
-                WHERE status=0 ORDER BY id LIMIT N
+lockPendingIds: SELECT id FROM t_seckill_outbox WHERE status=0 ORDER BY id LIMIT N FOR UPDATE SKIP LOCKED
+claimByIds    : UPDATE t_seckill_outbox SET status=3, claimed_by=实例ID, lease_until=NOW()+30s
+                WHERE status=0 AND id IN (...)
 findClaimed   : 只查 status=3 AND claimed_by=本实例
 releaseExpired: 租约过期仍停在 status=3 的消息放回 status=0
 ```
 
-- 互斥在数据库行锁层，不依赖 JVM `synchronized`；
+- 事务内采用 MySQL 8 `FOR UPDATE SKIP LOCKED` + `UPDATE WHERE id IN (...)` 分步抢占，多实例并行拉取互不阻塞；
+- 单批连续发送失败达到熔断阈值（默认 5 次）自动中断本轮并提前释放剩余未发消息租约，配合独立 `TaskScheduler` 线程池避免与对账任务互相阻塞；
 - 回写状态（成功/重试/失败补偿）均带 `WHERE id = ? AND status = 3 AND claimed_by = 本实例` 栅栏校验，租约丢失不会误覆盖或重复回补库存；
 - 实例崩溃后，租约到期由其他实例接管，不会永久卡住；
-- 语义是 at-least-once，消费端用唯一索引 + `stock_deducted` 做幂等。
+- 语义是 at-least-once，消费端用 `uk_user_activity_sku` + `t_stock_log(order_no, sku_id, op_type)` + `stock_deducted` 做全链路幂等。
 
 ### 订单状态机
 
@@ -332,7 +337,7 @@ OPTIONS / 白名单              → 直接放行
         → 失败：直接 401 {"code":401,"msg":"未登录 | Token无效 | Token已失效"}
 ```
 
-- **白名单集中在 `gateway.auth.whitelist`**（格式 `METHOD /ant/path`）：注册/登录/刷新、商品前台只读（spu 列表/详情、sku 列表、分类树、搜索）、秒杀活动/活动商品/库存查询、支付回调、`actuator/health`；`/api/product/internal/**` 故意不放进去——内部接口只给服务间 Feign 直连用；
+- **白名单集中在 `gateway.auth.whitelist`**（格式 `METHOD /ant/path`）：注册/登录/刷新、商品前台只读（spu 列表/详情、sku 列表、分类树、搜索）、秒杀活动/活动商品/库存查询、支付回调、`actuator/health`；网关对任何含 `/internal/` 的路径硬拒绝 403，并无条件剥离客户端伪造的 `X-Internal-Token` 头；
 - **为什么不复用 `common` 的 `JwtUtil`**：common 是 Servlet 栈（starter-web + MyBatis-Plus）的聚合模块，网关是 WebFlux，引入后会直接报 *Spring MVC found on classpath*；所以网关只保留验签那段，密钥来源与 common 保持一致（`JWT_SECRET` 环境变量 → `jwt.secret` → 开发默认值）；
 - **额外校验 `type=access`**：refresh token 有效期 7 天，如果允许它当 access 用，等于把会话有效期放大 14 倍；
 - **服务侧 `JwtAuthFilter` 保留不动**，形成「网关入口认证 + 服务侧防御性校验」双保险：网关收敛入口、集中维护白名单，服务侧防内网直连绕过网关；
@@ -346,7 +351,7 @@ OPTIONS / 白名单              → 直接放行
 
 V2 的设计：
 
-- 路径统一收敛到 `/internal/**`（订单服务）或 `/api/xxx/internal/**`（商品服务），网关不路由 `/internal/**`；
+- 所有服务的内部接口统一收敛到 `/internal/**`（订单 `/internal/order/**`、秒杀 `/internal/seckill/**`、商品 `/internal/product/**`），网关不路由 `/internal/**` 且 `GatewayAuthFilter` 对含 `/internal/` 的路径硬返回 403 并无条件剥离 `X-Internal-Token` 头；
 - 服务侧新增 `InternalApiKeyFilter`，校验 `X-Internal-Token`（环境变量 `INTERNAL_API_KEY`，
   缺省值只用于本地），校验通过才写入 `ROLE_INTERNAL`；
 - `SecurityConfig` 对内部路径要求 `hasRole("INTERNAL")`，不再 `permitAll`；
@@ -404,11 +409,12 @@ V2 的设计：
 mvn test
 ```
 
-当前共 **119 个单测**（common 12 / gateway 7 / user 4 / product 10 / order 35 / seckill 37 / payment 14），全部通过：
+当前共 **186 个单测**（common 14 / gateway 11 / user 8 / product 24 / order 43 / seckill 62 / payment 24），全部通过：
 
 - 单测不依赖 MySQL / Redis / MQ：外部依赖用 Mockito 隔离，`mvn test` 在任意机器可直接跑；
-- 覆盖范围：订单状态机与补偿/幂等/退款、支付金额与归属校验、双订单来源路由、HMAC 验签与回调幂等、
-  秒杀建单-扣库存-超时取消-退款-对账、Outbox 租约抢占、内部接口鉴权、商品缓存失效、JWT 与网关白名单；
+- 覆盖范围：订单状态机与补偿/幂等/退款、`pay_no` 重复支付冲突自动退款与 MQ 补偿、支付金额与归属校验、双订单来源路由、HMAC 验签与环境变量密钥、
+  秒杀核心流程（含 `limit_per_user > 1` / 多 SKU / `stock_deducted` 门禁 / 竞态反向回补 / 原子 Lua 回补 / 对账）、Outbox `SKIP LOCKED` 抢占与连续失败熔断、
+  有界本地缓存与独立调度线程池、商品按 `orderNo` 幂等库存与 `afterCommit` 缓存失效、搜索参数校验、RefreshToken 随机 `jti` 同秒轮换与 `SET NX` 防重放、网关 `/internal/` 403 硬拦截与头剥离；
 - 集成测试（真实 MySQL/Redis/MQ）未纳入默认流程，避免本地没起中间件就红。
 
 ---
@@ -585,13 +591,13 @@ mvn test
 - 修复：`getSpuCache` 对 `String` / `Map` 做反序列化兜底；
 - 效果：同 8 线程 QPS 104 → 449，64 线程热缓存 2385 QPS、P99 44ms。
 
-**3. 扣库存与建单之间没有补偿（一致性缺口，未修）**
+**3. 扣库存与建单之间没有补偿（历史一致性缺口，已在 V3/V4 闭合）**
 
-一轮压测里真实 SKU 库存被前几轮耗尽，消费端 `deductStock` 失败 → 消息重试 16 次进死信；
+早期压测里真实 SKU 库存被前几轮耗尽，消费端 `deductStock` 失败 → 消息重试 16 次进死信；
 但 Redis 库存已经扣掉、用户已收到「排队中」，最终既没订单也不退库存。
 
-- 这不是 Lua 的问题，而是「Redis 扣减 → MQ 发送 → 消费建单」之间缺最终一致兜底；
-- 建议：本地消息表 / RocketMQ 事务消息，消费失败回滚 Redis 库存或落补偿表；或秒杀活动前校验 Redis 库存 ≤ 真实 SKU 库存。
+- V3 补上了 Outbox 本地消息表 + 消费失败立即取消并回补 Redis + `@Scheduled` 对账兜底；
+- V4 进一步闭合三类并发竞态：`getUserOrder` / `getPayInfo` / `markPaid` 强校验 `stock_deducted = 1`、消费端 `markStockDeducted` 失败反向回补真实库存、商品侧新增 `t_stock_log(order_no, sku_id, op_type)` 幂等防重投双扣、预热扣除 Outbox 在途消息数。
 
 **4. Redisson 锁：压测证明可以不动**
 
@@ -600,8 +606,8 @@ mvn test
 
 **5. 活动/商品配置本地缓存：DB 查询 3→0，吞吐没变（收益在数据库负载）**
 
-针对「每请求 3 次 DB 查询」加了 3 秒 TTL 的进程内缓存（`SeckillConfigCache`），并把最后那次
-`countByUserAndActivity` 从热点路径移除（防重改由 Redis orderedKey + Lua 限购 + DB 唯一索引兜底）。
+针对「每请求 3 次 DB 查询」加了 3 秒 TTL 的有界进程内缓存（`SeckillConfigCache`，默认上限 10000 条并自动过期清理），并把最后那次
+`countByUserAndActivity` 从热点路径移除（防重统一由 Lua `KEYS[2]` 限购计数 + DB `uk_user_activity_sku` 唯一索引兜底，移除了多余的 `orderedKey`）。
 
 - 实测：577 / 635 TPS，与不做缓存的 602 在同一水平；
 - 说明 200 并发下瓶颈已经不在 DB 查询次数，而在 MQ 消费端的资源竞争与单实例网关；
@@ -631,10 +637,9 @@ mvn test
 - **高可用未验证**：Redis / MySQL / RocketMQ / Nacos 都是单实例，主从、故障转移、Sentinel 流控规则都不在本轮范围。
 - **秒杀单与普通单仍是两套表**：支付服务需要按 `order_source` 双来源路由，属于可用但不够彻底的方案；
   更彻底的做法是秒杀只做流量入口、统一落订单服务，已列为演进方向。
-- **Outbox 是 at-least-once**：多实例/崩溃恢复时可能重复投递，消费端靠 `uk_user_activity` + `stock_deducted` 幂等；
+- **Outbox 是 at-least-once**：多实例/崩溃恢复时可能重复投递，消费端靠 `uk_user_activity_sku` + `t_stock_log(order_no, sku_id, op_type)` + `stock_deducted` 做端到端幂等；
   死信队列的人工重放工具未做。
-- **扣库存与标记之间仍有崩溃窗口**：真实库存扣成功、`stock_deducted` 尚未落库时进程崩溃，重试会再扣一次；
-  要彻底闭合需要商品侧库存流水幂等表（按 orderNo 去重），当前靠对账与人工兜底。
+- **单机与多实例演进**：Snowflake 节点 ID（`SNOWFLAKE_WORKER_ID` / `SNOWFLAKE_DATACENTER_ID`）与 `PAY_MOCK_SECRET` 已支持环境变量配置，Outbox 抢占已切至 MySQL 8 `FOR UPDATE SKIP LOCKED` + 单批连续失败熔断；但对账任务仍为单实例 `@Scheduled`（幂等但多实例会产生重复扫描），生产可替换为分布式调度（XXL-JOB / ElasticJob）。
 - **退款范围有限**：只支持已支付未发货（1→5），已发货退款、部分退款、真实支付网关退款未实现（当前为模拟退款）。
 - **对账任务是单实例 `@Scheduled`**：多实例会重复执行，操作本身幂等但会产生重复 Feign 调用；
   生产应换成分布式调度（XXL-JOB / ElasticJob）并加执行锁。
@@ -663,7 +668,8 @@ ecommerce-platform/
 │   ├── benchmark.md             # 压测方案（含失效方案复盘）
 │   └── migrations/              # 增量变更脚本（已有库升级用）
 │       ├── V2__security_hardening.sql
-│       └── V3__seckill_payment_outbox.sql
+│       ├── V3__seckill_payment_outbox.sql
+│       └── V4__p0_p1_consistency_and_security.sql
 ├── tools/loadtest/              # 压测工具（零依赖 Python）
 │   ├── seckill_bench.py         # 秒杀/商品/混合流量压测器
 │   ├── README.md                # 执行手册

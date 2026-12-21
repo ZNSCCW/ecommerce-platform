@@ -150,6 +150,19 @@ CREATE TABLE IF NOT EXISTS `t_sku` (
   KEY `idx_price` (`price`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='SKU表';
 
+-- 库存变动幂等流水表（按 order_no + sku_id + op_type 去重，防止消息重投/并发重试导致双扣或双补真实库存）
+CREATE TABLE IF NOT EXISTS `t_stock_log` (
+  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '流水ID',
+  `order_no` varchar(64) NOT NULL COMMENT '业务单号（普通订单号/秒杀订单号）',
+  `sku_id` bigint NOT NULL COMMENT 'SKU ID',
+  `op_type` tinyint NOT NULL COMMENT '操作类型：1-扣减 2-回补',
+  `quantity` int NOT NULL COMMENT '变动数量',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_order_sku_op` (`order_no`, `sku_id`, `op_type`),
+  KEY `idx_sku_id` (`sku_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='库存变动幂等流水表';
+
 -- 初始数据：示例商品
 INSERT INTO `t_category` (`id`, `name`, `parent_id`, `level`) VALUES
 (1, '手机数码', NULL, 1),
@@ -183,6 +196,7 @@ CREATE TABLE IF NOT EXISTS `t_order` (
   `total_amount` decimal(10,2) NOT NULL COMMENT '订单总金额',
   `pay_amount` decimal(10,2) NOT NULL COMMENT '实付金额',
   `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0-待支付 1-已支付 2-已发货 3-已完成 4-已取消 5-已退款',
+  `pay_no` varchar(32) DEFAULT NULL COMMENT '支付流水号（用于区分同一支付单幂等重试与重复支付冲突）',
   `pay_time` datetime DEFAULT NULL COMMENT '支付时间',
   `cancel_time` datetime DEFAULT NULL COMMENT '取消时间',
   `cancel_reason` varchar(255) DEFAULT NULL COMMENT '取消原因',
@@ -275,6 +289,7 @@ CREATE TABLE IF NOT EXISTS `t_seckill_order` (
   `quantity` int NOT NULL DEFAULT '1' COMMENT '数量',
   `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0-待支付 1-已支付 2-已取消 3-已退款',
   `stock_deducted` tinyint NOT NULL DEFAULT '0' COMMENT '真实SKU库存是否已扣：0-未扣 1-已扣',
+  `pay_no` varchar(32) DEFAULT NULL COMMENT '支付流水号（用于区分同一支付单幂等重试与重复支付冲突）',
   `pay_time` datetime DEFAULT NULL COMMENT '支付时间',
   `cancel_time` datetime DEFAULT NULL COMMENT '取消时间',
   `cancel_reason` varchar(255) DEFAULT NULL COMMENT '取消原因',
@@ -284,8 +299,8 @@ CREATE TABLE IF NOT EXISTS `t_seckill_order` (
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_order_no` (`order_no`),
-  -- 同一用户同一活动只能秒杀一次（配合 Lua 限购 + Redisson 锁的数据库兜底）
-  UNIQUE KEY `uk_user_activity` (`user_id`, `activity_id`),
+  -- 同一用户同一活动同一 SKU 唯一约束（与 Redis 限购粒度 (activityId, skuId, userId) 对齐）
+  UNIQUE KEY `uk_user_activity_sku` (`user_id`, `activity_id`, `sku_id`),
   KEY `idx_user_id` (`user_id`),
   KEY `idx_activity_id` (`activity_id`),
   KEY `idx_sku_id` (`sku_id`),

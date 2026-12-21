@@ -32,9 +32,21 @@ public class AuthController {
     @PostMapping("/logout")
     public Result<Void> logout(@RequestHeader("Authorization") String authHeader,
                                 @Valid @RequestBody RefreshTokenRequest request) {
-        String accessToken = authHeader.replace("Bearer ", "");
-        authService.logout(accessToken, request.getRefreshToken());
+        String accessToken = extractBearerToken(authHeader);
+        String refreshToken = request.getRefreshToken() == null ? null : request.getRefreshToken().trim();
+        authService.logout(accessToken, refreshToken);
         return Result.success();
+    }
+
+    private String extractBearerToken(String authHeader) {
+        if (authHeader == null) {
+            return "";
+        }
+        String trimmed = authHeader.trim();
+        if (trimmed.length() >= 7 && trimmed.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return trimmed.substring(7).trim();
+        }
+        return trimmed;
     }
 
     @GetMapping("/info")

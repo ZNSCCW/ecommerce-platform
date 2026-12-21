@@ -21,6 +21,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.messaging.Message;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -300,18 +301,29 @@ class OrderServiceTest {
                 .isInstanceOfSatisfying(BusinessException.class,
                         e -> assertThat(e.getCode()).isEqualTo(3001));
 
-        verify(orderTxService, never()).updateStatus(anyLong(), anyInt());
+        verify(orderTxService, never()).markPaid(anyLong(), any());
     }
 
     @Test
-    @DisplayName("payByOrderNo：正常订单更新为已支付(1)")
+    @DisplayName("payByOrderNo：正常订单委托 OrderTxService.markPaid（兼容空 payNo）")
     void payByOrderNo_success_updatesStatusToPaid() {
         when(orderMapper.findByOrderNo("NO-7"))
                 .thenReturn(order(7L, USER_ID, "NO-7", OrderStateMachine.PENDING));
 
         orderService.payByOrderNo("NO-7");
 
-        verify(orderTxService).updateStatus(7L, OrderStateMachine.PAID);
+        verify(orderTxService).markPaid(7L, null);
+    }
+
+    @Test
+    @DisplayName("payByOrderNo：透传 payNo 到 OrderTxService.markPaid")
+    void payByOrderNo_withPayNo_delegatesPayNo() {
+        when(orderMapper.findByOrderNo("NO-7"))
+                .thenReturn(order(7L, USER_ID, "NO-7", OrderStateMachine.PENDING));
+
+        orderService.payByOrderNo("NO-7", "PAY-100");
+
+        verify(orderTxService).markPaid(7L, "PAY-100");
     }
 
     @Test
@@ -335,6 +347,30 @@ class OrderServiceTest {
         assertThat(vo.getUserId()).isEqualTo(3L);
         assertThat(vo.getPayAmount()).isEqualByComparingTo("88.00");
         assertThat(vo.getStatus()).isEqualTo(OrderStateMachine.PAID);
+    }
+
+    @Test
+    @DisplayName("Snowflake workerId/datacenterId 可通过配置覆盖并生成有效单号")
+    void snowflake_respectsConfiguredWorkerAndDatacenterId() {
+        ReflectionTestUtils.setField(orderService, "workerId", 7L);
+        ReflectionTestUtils.setField(orderService, "datacenterId", 5L);
+        orderService.initSnowflake();
+
+        when(productFeignClient.getSku(101L)).thenReturn(Result.success(sku(101L, "手机", "10.00")));
+        when(productFeignClient.deductStock(101L, 1)).thenReturn(Result.success(true));
+        when(orderTxService.create(any(Order.class), anyList())).thenAnswer(invocation -> {
+            Order created = invocation.getArgument(0);
+            created.setId(88L);
+            return created;
+        });
+        when(orderItemMapper.findByOrderId(88L)).thenReturn(List.of());
+
+        OrderVO vo = orderService.createOrder(USER_ID, requestOf(item(101L, 1)), null);
+        long orderNo = Long.parseLong(vo.getOrderNo());
+
+        // Hutool Snowflake 位布局：workerId 占 bit[12..16]，datacenterId 占 bit[17..21]
+        assertThat((orderNo >> 12) & 0x1FL).isEqualTo(7L);
+        assertThat((orderNo >> 17) & 0x1FL).isEqualTo(5L);
     }
 
     // ==================== fixtures ====================

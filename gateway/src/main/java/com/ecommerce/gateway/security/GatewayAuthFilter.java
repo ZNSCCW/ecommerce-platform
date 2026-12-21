@@ -38,6 +38,8 @@ public class GatewayAuthFilter implements GlobalFilter, Ordered {
 
     /** 网关在通过鉴权后写入下游的 userId 头 */
     public static final String USER_ID_HEADER = "X-User-Id";
+    /** 服务间内部鉴权头：外部请求一律剥离，防止客户端伪造 */
+    public static final String INTERNAL_TOKEN_HEADER = "X-Internal-Token";
 
     private static final AntPathMatcher MATCHER = new AntPathMatcher();
     private static final String BEARER = "Bearer ";
@@ -47,22 +49,31 @@ public class GatewayAuthFilter implements GlobalFilter, Ordered {
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
-        if (!properties.isEnabled()) {
-            return chain.filter(exchange);
-        }
-
         ServerHttpRequest request = exchange.getRequest();
         String path = request.getURI().getPath();
         String method = request.getMethod() == null ? "" : request.getMethod().name();
 
+        // 任何含 /internal/ 的路径一律在网关硬拒绝（403），即使白名单配置宽松或开启调试也不放行
+        if (isInternalPath(path)) {
+            log.warn("网关拦截外部访问内部路径: method={}, path={}", method, path);
+            return forbidden(exchange, "禁止访问内部接口");
+        }
+
+        // 无条件剥离客户端传入的内部鉴权头与伪造身份头
+        ServerWebExchange sanitized = stripUntrustedHeaders(exchange);
+
+        if (!properties.isEnabled()) {
+            return chain.filter(sanitized);
+        }
+
         // CORS 预检不带 Authorization，必须放行，否则浏览器侧跨域直接失败
         if ("OPTIONS".equalsIgnoreCase(method) || isWhitelisted(method, path)) {
-            return chain.filter(exchange);
+            return chain.filter(sanitized);
         }
 
         String authorization = request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
         if (authorization == null || !authorization.startsWith(BEARER)) {
-            return unauthorized(exchange, "未登录");
+            return unauthorized(sanitized, "未登录");
         }
 
         String token = authorization.substring(BEARER.length()).trim();
@@ -71,23 +82,42 @@ public class GatewayAuthFilter implements GlobalFilter, Ordered {
             userId = JwtVerifier.verifyAccessToken(token);
         } catch (Exception e) {
             log.debug("网关验签失败: path={}, reason={}", path, e.getMessage());
-            return unauthorized(exchange, "Token无效");
+            return unauthorized(sanitized, "Token无效");
         }
 
         return redisTemplate.hasKey(properties.getBlacklistPrefix() + token)
                 .defaultIfEmpty(Boolean.FALSE)
                 .flatMap(blocked -> {
                     if (Boolean.TRUE.equals(blocked)) {
-                        return unauthorized(exchange, "Token已失效");
+                        return unauthorized(sanitized, "Token已失效");
                     }
-                    return chain.filter(withUserId(exchange, userId));
+                    return chain.filter(withUserId(sanitized, userId));
                 });
     }
 
-    /** 透传 userId：先删客户端伪造的同名头，再写入验签结果 */
+    static boolean isInternalPath(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        return "/internal".equals(path) || path.startsWith("/internal/") || path.contains("/internal/");
+    }
+
+    /** 剥离客户端可能伪造的内部鉴权头与身份头 */
+    private ServerWebExchange stripUntrustedHeaders(ServerWebExchange exchange) {
+        ServerHttpRequest mutated = exchange.getRequest().mutate()
+                .headers(headers -> {
+                    headers.remove(INTERNAL_TOKEN_HEADER);
+                    headers.remove(USER_ID_HEADER);
+                })
+                .build();
+        return exchange.mutate().request(mutated).build();
+    }
+
+    /** 透传 userId：先删客户端伪造的同名头与内部头，再写入验签结果 */
     private ServerWebExchange withUserId(ServerWebExchange exchange, Long userId) {
         ServerHttpRequest mutated = exchange.getRequest().mutate()
                 .headers(headers -> {
+                    headers.remove(INTERNAL_TOKEN_HEADER);
                     headers.remove(USER_ID_HEADER);
                     headers.set(USER_ID_HEADER, String.valueOf(userId));
                 })
@@ -112,10 +142,18 @@ public class GatewayAuthFilter implements GlobalFilter, Ordered {
     }
 
     private Mono<Void> unauthorized(ServerWebExchange exchange, String message) {
+        return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, message);
+    }
+
+    private Mono<Void> forbidden(ServerWebExchange exchange, String message) {
+        return writeError(exchange, HttpStatus.FORBIDDEN, 403, message);
+    }
+
+    private Mono<Void> writeError(ServerWebExchange exchange, HttpStatus status, int code, String message) {
         ServerHttpResponse response = exchange.getResponse();
-        response.setStatusCode(HttpStatus.UNAUTHORIZED);
+        response.setStatusCode(status);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
-        byte[] body = ("{\"code\":401,\"msg\":\"" + message + "\",\"data\":null}")
+        byte[] body = ("{\"code\":" + code + ",\"msg\":\"" + message + "\",\"data\":null}")
                 .getBytes(StandardCharsets.UTF_8);
         return response.writeWith(Mono.just(response.bufferFactory().wrap(body)));
     }

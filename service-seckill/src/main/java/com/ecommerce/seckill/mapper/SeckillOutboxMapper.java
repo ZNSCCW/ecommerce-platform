@@ -12,26 +12,54 @@ import java.util.List;
 /**
  * 本地消息表 Mapper。
  *
- * 多实例投递靠数据库行锁保证「同一行只会被一个实例抢到」：
- * {@link #claimPending} 把 status 从 0 原子改成 3 并写入抢占者与租约，
- * 各实例随后只查询自己名下的消息，从而不会重复投递。
+ * 多实例投递靠 MySQL 8 {@code FOR UPDATE SKIP LOCKED} + 事务内分步抢占保证：
+ * 并发实例跳过彼此正在锁定的行，直接抓取下一批待投递消息，避免多实例抢锁阻塞争用。
  */
 @Mapper
 public interface SeckillOutboxMapper extends BaseMapper<SeckillOutbox> {
 
     /**
-     * 抢占一批待投递消息。
-     *
-     * <p>UPDATE 会对待改行加写锁，并发实例只能有一个把同一行从 0 改成 3，
-     * 因此返回的行数就是本实例真正抢到的条数（另一个实例的 WHERE 条件不再命中）。
-     * ORDER BY id 保证同一用户的消息仍先入先出。
+     * 事务内锁定一批待投递消息 ID（MySQL 8 {@code FOR UPDATE SKIP LOCKED}），
+     * 并发实例跳过已锁行直接领取下一批，避免锁等待争用。
      */
-    @Update("UPDATE t_seckill_outbox SET status = 3, claimed_by = #{instanceId}, " +
-            "lease_until = DATE_ADD(NOW(), INTERVAL #{leaseSeconds} SECOND), updated_at = NOW() " +
-            "WHERE status = 0 ORDER BY id LIMIT #{limit}")
-    int claimPending(@Param("instanceId") String instanceId,
-                     @Param("limit") int limit,
-                     @Param("leaseSeconds") int leaseSeconds);
+    @Select("SELECT id FROM t_seckill_outbox WHERE status = 0 ORDER BY id LIMIT #{limit} FOR UPDATE SKIP LOCKED")
+    List<Long> lockPendingIds(@Param("limit") int limit);
+
+    /**
+     * 将事务内锁定的待投递消息批量标记为「投递中(3)」并写入抢占实例与租约。
+     */
+    @Update({
+            "<script>",
+            "UPDATE t_seckill_outbox SET status = 3, claimed_by = #{instanceId}, ",
+            "lease_until = DATE_ADD(NOW(), INTERVAL #{leaseSeconds} SECOND), updated_at = NOW() ",
+            "WHERE status = 0 AND id IN ",
+            "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>",
+            "</script>"
+    })
+    int claimByIds(@Param("ids") List<Long> ids,
+                   @Param("instanceId") String instanceId,
+                   @Param("leaseSeconds") int leaseSeconds);
+
+    /**
+     * 批量熔断提前释放未发送消息的租约，放回 status=0 供恢复后立即投递。
+     */
+    @Update({
+            "<script>",
+            "UPDATE t_seckill_outbox SET status = 0, claimed_by = NULL, lease_until = NULL, updated_at = NOW() ",
+            "WHERE status = 3 AND claimed_by = #{instanceId} AND id IN ",
+            "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>",
+            "</script>"
+    })
+    int releaseClaimedByIds(@Param("ids") List<Long> ids, @Param("instanceId") String instanceId);
+
+    /**
+     * 统计指定活动+SKU 在 Outbox 中尚未投递到 MQ 的在途消息数（status IN (0, 3)），
+     * 供库存预热和 DB 兜底查库存扣除在途占位，防止重复预热放大库存。
+     */
+    @Select("SELECT COUNT(*) FROM t_seckill_outbox " +
+            "WHERE activity_id = #{activityId} AND sku_id = #{skuId} AND status IN (0, 3)")
+    int countInFlightByActivityAndSku(@Param("activityId") Long activityId,
+                                      @Param("skuId") Long skuId);
 
     /** 查询本实例当前占用的消息（包含上一轮没来得及回写状态的，可立即重试） */
     @Select("SELECT * FROM t_seckill_outbox WHERE status = 3 AND claimed_by = #{instanceId} ORDER BY id")

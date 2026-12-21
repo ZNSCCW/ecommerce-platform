@@ -43,6 +43,12 @@ rocketmq:
 # 支付配置
 pay:
   mock-mode: true                    # true=模拟支付模式，集成支付宝时改为 false
+  mock-secret: ${PAY_MOCK_SECRET:dev-mock-secret-change-me}
   alipay-app-id: 2021000000000000    # TODO: 替换为沙箱 APPID
   notify-url: https://your-domain.com/api/payment/notify  # TODO: 替换为外网可访问的回调地址
   return-url: https://your-domain.com/#/payment/success   # TODO: 替换为前端跳转地址
+
+# 雪花算法节点配置（多实例部署时通过环境变量分别指定，避免 ID 冲突）
+snowflake:
+  worker-id: ${SNOWFLAKE_WORKER_ID:1}
+  datacenter-id: ${SNOWFLAKE_DATACENTER_ID:3}

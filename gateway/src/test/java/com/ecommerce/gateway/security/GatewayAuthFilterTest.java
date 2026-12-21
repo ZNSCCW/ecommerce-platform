@@ -133,6 +133,70 @@ class GatewayAuthFilterTest {
                 .isEqualTo("42");
     }
 
+    @Test
+    void internalRootPathShouldReturn403EvenWithValidTokenAndInternalHeader() {
+        String access = token(42L, "access", 60_000);
+        AtomicReference<ServerWebExchange> passed = new AtomicReference<>();
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.put("/internal/product/sku/stock/deduct")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + access)
+                        .header(GatewayAuthFilter.INTERNAL_TOKEN_HEADER, "dev-internal-key-change-me"));
+
+        filter.filter(exchange, chain(passed)).block();
+
+        assertThat(passed.get()).isNull();
+        assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void nestedInternalPathShouldReturn403EvenWhenMatchingBroadWhitelist() {
+        // 白名单配置了 GET /api/product/**，但含 /internal/ 必须硬拒绝 403
+        AtomicReference<ServerWebExchange> passed = new AtomicReference<>();
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/product/internal/sku/1")
+                        .header(GatewayAuthFilter.INTERNAL_TOKEN_HEADER, "stolen-key"));
+
+        filter.filter(exchange, chain(passed)).block();
+
+        assertThat(passed.get()).isNull();
+        assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void whitelistedPathShouldStripClientSuppliedInternalTokenAndUserIdHeaders() {
+        AtomicReference<ServerWebExchange> passed = new AtomicReference<>();
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/user/login")
+                        .header(GatewayAuthFilter.INTERNAL_TOKEN_HEADER, "spoofed-internal")
+                        .header(GatewayAuthFilter.USER_ID_HEADER, "999"));
+
+        filter.filter(exchange, chain(passed)).block();
+
+        assertThat(passed.get()).isNotNull();
+        assertThat(passed.get().getRequest().getHeaders().getFirst(GatewayAuthFilter.INTERNAL_TOKEN_HEADER))
+                .isNull();
+        assertThat(passed.get().getRequest().getHeaders().getFirst(GatewayAuthFilter.USER_ID_HEADER))
+                .isNull();
+    }
+
+    @Test
+    void authenticatedPathShouldStripClientSuppliedInternalTokenHeader() {
+        String access = token(42L, "access", 60_000);
+        AtomicReference<ServerWebExchange> passed = new AtomicReference<>();
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/seckill")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + access)
+                        .header(GatewayAuthFilter.INTERNAL_TOKEN_HEADER, "spoofed-internal"));
+
+        filter.filter(exchange, chain(passed)).block();
+
+        assertThat(passed.get()).isNotNull();
+        assertThat(passed.get().getRequest().getHeaders().getFirst(GatewayAuthFilter.USER_ID_HEADER))
+                .isEqualTo("42");
+        assertThat(passed.get().getRequest().getHeaders().getFirst(GatewayAuthFilter.INTERNAL_TOKEN_HEADER))
+                .isNull();
+    }
+
     private GatewayFilterChain chain(AtomicReference<ServerWebExchange> holder) {
         return exchange -> {
             holder.set(exchange);

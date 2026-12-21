@@ -1,6 +1,7 @@
 package com.ecommerce.payment.config;
 
 import lombok.Data;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 
@@ -32,9 +33,10 @@ public class PayConfig {
 
     /**
      * 模拟支付回调的 HMAC 签名密钥。
-     * createPay 生成的模拟表单带 sign=HMAC(secret, payNo|tradeNo|total_amount)，
+     * createPay 生成的模拟表单带 sign=HMAC(secret, payNo|tradeNo|trade_status|total_amount)，
      * handleNotify 验签通过才允许更新支付状态——防止伪造回调把任意订单标记为已支付。
-     * 学习/部署环境请改为随机值；正式集成支付宝后移除。
+     * 生产/测试部署请通过环境变量 PAY_MOCK_SECRET 或配置项 pay.mock-secret 覆盖；正式集成支付宝后移除。
      */
-    private String mockSecret = "dev-mock-secret-change-me";  // TODO: 替换为随机值
+    @Value("${pay.mock-secret:${PAY_MOCK_SECRET:dev-mock-secret-change-me}}")
+    private String mockSecret = System.getenv().getOrDefault("PAY_MOCK_SECRET", "dev-mock-secret-change-me");
 }

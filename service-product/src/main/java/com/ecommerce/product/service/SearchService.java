@@ -179,10 +179,13 @@ public class SearchService {
             // 只搜索已上架商品
             boolQuery.filter(QueryBuilders.termQuery("status", 1));
 
+            int page = request.getPage() == null ? 1 : Math.max(1, Math.min(request.getPage(), 100));
+            int size = request.getSize() == null ? 20 : Math.max(1, Math.min(request.getSize(), 100));
+
             SearchSourceBuilder sourceBuilder = new SearchSourceBuilder()
                     .query(boolQuery)
-                    .from((request.getPage() - 1) * request.getSize())
-                    .size(request.getSize())
+                    .from((page - 1) * size)
+                    .size(size)
                     .highlighter(new HighlightBuilder()
                             .field("name")
                             .field("brand")

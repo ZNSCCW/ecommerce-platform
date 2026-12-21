@@ -77,7 +77,7 @@ gateway:
       - "POST /api/user/login"
       - "POST /api/user/register"
       - "POST /api/user/refresh"
-      # 商品：只放行前台只读接口（注意不要用 /api/product/**，否则 /internal/** 会被匿名放行）
+      # 商品：只放行前台只读接口（内部接口已统一迁至 /internal/product/** 且网关对含 /internal/ 路径硬返回 403）
       - "GET /api/product/spu/page"
       - "GET /api/product/spu/*"
       - "GET /api/product/sku/spu/*"

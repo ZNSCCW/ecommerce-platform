@@ -23,6 +23,13 @@ public interface OrderMapper extends BaseMapper<Order> {
                              @Param("oldStatus") Integer oldStatus,
                              @Param("newStatus") Integer newStatus);
 
+    /**
+     * 原子置为已支付并落库 pay_no：WHERE status = 0 保证只有首个支付单能成功。
+     */
+    @Update("UPDATE t_order SET status = 1, pay_no = #{payNo}, pay_time = NOW(), updated_at = NOW() " +
+            "WHERE id = #{orderId} AND status = 0 AND deleted = 0")
+    int markPaid(@Param("orderId") Long orderId, @Param("payNo") String payNo);
+
     @Select("SELECT * FROM t_order WHERE order_no = #{orderNo} AND deleted = 0 LIMIT 1")
     Order findByOrderNo(@Param("orderNo") String orderNo);
 

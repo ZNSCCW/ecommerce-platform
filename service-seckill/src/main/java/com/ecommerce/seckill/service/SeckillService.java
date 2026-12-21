@@ -1,14 +1,11 @@
 package com.ecommerce.seckill.service;
 
-import cn.hutool.core.io.resource.ResourceUtil;
-import cn.hutool.core.lang.Snowflake;
-import cn.hutool.core.util.IdUtil;
 import com.ecommerce.common.BusinessException;
 import com.ecommerce.common.ResultCode;
+import com.ecommerce.seckill.config.SeckillRedisScripts;
 import com.ecommerce.seckill.dto.SeckillRequest;
 import com.ecommerce.seckill.dto.SeckillResponse;
 import com.ecommerce.seckill.entity.SeckillActivity;
-import com.ecommerce.seckill.entity.SeckillOrder;
 import com.ecommerce.seckill.entity.SeckillOutbox;
 import com.ecommerce.seckill.entity.SeckillProduct;
 import com.ecommerce.seckill.feign.ProductFeignClient;
@@ -31,6 +28,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -63,29 +61,39 @@ public class SeckillService {
 
     /** 是否走本地消息表（Outbox）异步投递；false 时退回原来的同步 syncSend */
     @Value("${seckill.outbox.enabled:true}")
-    private boolean outboxEnabled;
+    private boolean outboxEnabled = true;
 
     /** Lua 脚本缓存 */
     private DefaultRedisScript<Long> stockLuaScript;
 
     /** 库存缓存前缀 */
     private static final String STOCK_PREFIX = "seckill:stock:";
-    /** 用户限购前缀 */
+    /** 用户限购前缀（Lua KEYS[2]，唯一的 Redis 限购事实源，支持 limit_per_user >= 1） */
     private static final String LIMIT_PREFIX = "seckill:limit:";
-    /** 已购用户去重前缀（订单去重标记） */
-    private static final String ORDERED_PREFIX = "seckill:ordered:";
-    /** 分布式锁前缀（必须与 ORDERED_PREFIX 不同！否则 tryLock 创建的锁会被 hasKey 误判为已下单） */
+    /** 分布式锁前缀 */
     private static final String LOCK_PREFIX = "seckill:lock:";
 
-    /** 是否启用每用户分布式锁（一人一单已由 Lua 的限购 key 原子保证，可用 -Dseckill.lock.enabled=false 关闭做压测对比） */
+    /** 是否启用每用户分布式锁（限购已由 Lua KEYS[2] 原子保证，可用 -Dseckill.lock.enabled=false 关闭做压测对比） */
     @Value("${seckill.lock.enabled:true}")
-    private boolean lockEnabled;
+    private boolean lockEnabled = true;
 
     @PostConstruct
-    public void init() {        // 加载 Lua 脚本
-        stockLuaScript = new DefaultRedisScript<>();
-        stockLuaScript.setLocation(new ClassPathResource("lua/seckill_stock.lua"));
-        stockLuaScript.setResultType(Long.class);
+    public void init() {
+        stockLuaScript = loadStockLuaScript();
+    }
+
+    private DefaultRedisScript<Long> stockLuaScript() {
+        if (stockLuaScript == null) {
+            stockLuaScript = loadStockLuaScript();
+        }
+        return stockLuaScript;
+    }
+
+    private DefaultRedisScript<Long> loadStockLuaScript() {
+        DefaultRedisScript<Long> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/seckill_stock.lua"));
+        script.setResultType(Long.class);
+        return script;
     }
 
     // ==================== 库存预热 ====================
@@ -109,13 +117,14 @@ public class SeckillService {
         List<SeckillProduct> products = productMapper.findByActivityId(activityId);
         for (SeckillProduct p : products) {
             String stockKey = STOCK_PREFIX + activityId + ":" + p.getSkuId();
-            // 用「配置库存 - 已售」而不是直接写配置库存：
-            // 活动进行中重复调用预热时，直接写满会让已售出的部分重新可抢，造成超卖
+            // 用「配置库存 - 已落单已售 - Outbox 在途消息数」计算剩余库存：
+            // 活动进行中重复预热时，Outbox 中尚未消费落库的在途占位也必须扣除，防止超卖
             int sold = orderMapper.countByActivityAndSku(activityId, p.getSkuId());
-            int remaining = Math.max(0, p.getSeckillStock() - sold);
+            int inFlight = outboxMapper.countInFlightByActivityAndSku(activityId, p.getSkuId());
+            int remaining = Math.max(0, p.getSeckillStock() - sold - inFlight);
             redisTemplate.opsForValue().set(stockKey, String.valueOf(remaining), expireSec, TimeUnit.SECONDS);
-            log.info("秒杀库存预热: key={}, configured={}, sold={}, remaining={}, ttl={}s",
-                    stockKey, p.getSeckillStock(), sold, remaining, expireSec);
+            log.info("秒杀库存预热: key={}, configured={}, sold={}, inFlight={}, remaining={}, ttl={}s",
+                    stockKey, p.getSeckillStock(), sold, inFlight, remaining, expireSec);
         }
         // 预热读完 DB 的最新配置，让进程内缓存立即失效，避免继续用旧的活动时间/价格
         configCache.invalidateAll();
@@ -175,29 +184,14 @@ public class SeckillService {
         }
 
         try {
-            // 4. 检查是否已下过单（Redis 标记 + DB 双检）
-            String orderedKey = ORDERED_PREFIX + activityId + ":" + skuId + ":" + userId;
-            if (Boolean.TRUE.equals(redisTemplate.hasKey(orderedKey))) {
-                log.warn("[seckill] REPEAT@orderedKey: {}", orderedKey);
-                throw new BusinessException(ResultCode.SECKILL_REPEAT);
-            }
-            // DB 双检：原本每请求一次 count(*)，是热点路径上第三次 DB 查询。
-            // 压测后移到「防重链条」的最后一环：
-            //   ① SeckillConfigCache 拿限购配置（本地缓存，不打库）
-            //   ② orderedKey（Redis，30 分钟）
-            //   ③ Lua 里的 KEYS[2] 限购计数（原子，活动时长）
-            //   ④ 消费端建单时 uk_user_activity 唯一索引兜底
-            // 前 ①②③ 已能挡住重复下单，④ 是 Redis 丢数据时的最后防线，
-            // 因此热点路径不再查这条 count(*)。
-
-            // 5. Lua 原子扣库存
-            //   Lua 参数: KEYS[1]=库存key KEYS[2]=限购key ARGV[1]=扣减数量 ARGV[2]=每人限购 ARGV[3]=限购过期秒数
+            // 4. Lua 原子扣库存 + 限购计数（KEYS[2] 作为唯一 Redis 限购事实源，支持 limit_per_user >= 1）
+            //    Lua 参数: KEYS[1]=库存key KEYS[2]=限购key ARGV[1]=扣减数量 ARGV[2]=每人限购 ARGV[3]=限购过期秒数
             String stockKey = STOCK_PREFIX + activityId + ":" + skuId;
             String limitKey = LIMIT_PREFIX + activityId + ":" + skuId + ":" + userId;
             long expireSec = Math.max(1,
                     java.time.Duration.between(now, activity.getEndTime()).getSeconds());
 
-            Long result = redisTemplate.execute(stockLuaScript,
+            Long result = redisTemplate.execute(stockLuaScript(),
                     Arrays.asList(stockKey, limitKey),
                     "1",  // ARGV[1] 扣减数量
                     String.valueOf(seckillProduct.getLimitPerUser()),  // ARGV[2] 每人限购
@@ -212,11 +206,8 @@ public class SeckillService {
                 throw new BusinessException(ResultCode.SECKILL_STOCK_EMPTY);
             }
 
-            // 6. 标记已下单（Redis，防止重复提交）
-            redisTemplate.opsForValue().set(orderedKey, "1", 30, TimeUnit.MINUTES);
-
-            // 7. 异步建单：写本地消息表（Outbox），由 SeckillOutboxPublisher 异步投递 MQ。
-            //    请求线程不再等 MQ 回执；写库失败会回补 Redis 库存，投递失败由 publisher 重试/补偿。
+            // 5. 异步建单：写本地消息表（Outbox），由 SeckillOutboxPublisher 异步投递 MQ。
+            //    请求线程不再等 MQ 回执；写库或同步发送失败都会原子回补 Redis 库存与限购计数。
             String msgBody = activityId + ":" + skuId + ":" + userId + ":" + seckillProduct.getSeckillPrice();
             if (outboxEnabled) {
                 try {
@@ -231,14 +222,22 @@ public class SeckillService {
                     outbox.setUpdatedAt(LocalDateTime.now());
                     outboxMapper.insert(outbox);
                 } catch (Exception e) {
-                    // 本地消息都没写进去：撤销 Redis 侧的扣减与标记，让用户还能重试
-                    compensateRedis(stockKey, limitKey, orderedKey);
-                    log.error("[seckill] 写本地消息表失败, 已回补库存: userId={}, activityId={}", userId, activityId, e);
+                    // 本地消息都没写进去：撤销 Redis 侧的扣减与限购计数，让用户还能重试
+                    compensateRedis(stockKey, limitKey);
+                    log.error("[seckill] 写本地消息表失败, 已回补库存: userId={}, activityId={}, skuId={}",
+                            userId, activityId, skuId, e);
                     throw new BusinessException(ResultCode.FAILED);
                 }
             } else {
-                rocketMQTemplate.syncSend("seckill-order-topic",
-                        MessageBuilder.withPayload(msgBody).build());
+                try {
+                    rocketMQTemplate.syncSend("seckill-order-topic",
+                            MessageBuilder.withPayload(msgBody).build());
+                } catch (Exception e) {
+                    compensateRedis(stockKey, limitKey);
+                    log.error("[seckill] 同步发送 MQ 失败, 已回补库存: userId={}, activityId={}, skuId={}",
+                            userId, activityId, skuId, e);
+                    throw new BusinessException(ResultCode.FAILED);
+                }
             }
 
             // 返回排队成功
@@ -255,13 +254,15 @@ public class SeckillService {
     }
 
     /**
-     * Redis 侧回滚：库存 +1，并清掉限购/已购标记，保证「扣了库存但没建单」不会把用户卡死。
+     * Redis 侧原子回滚：仅当 stock key 仍存在时 +1，并按次扣回限购计数，
+     * 保证「扣了库存但没建单」不会把用户卡死，也不会在活动过期后残留无 TTL 的僵尸 key。
      */
-    private void compensateRedis(String stockKey, String limitKey, String orderedKey) {
+    private void compensateRedis(String stockKey, String limitKey) {
         try {
-            redisTemplate.opsForValue().increment(stockKey);
-            redisTemplate.delete(limitKey);
-            redisTemplate.delete(orderedKey);
+            redisTemplate.execute(SeckillRedisScripts.RESTORE_STOCK_SCRIPT,
+                    Collections.singletonList(stockKey), "1");
+            redisTemplate.execute(SeckillRedisScripts.ROLLBACK_LIMIT_SCRIPT,
+                    Collections.singletonList(limitKey), "1");
         } catch (Exception e) {
             log.error("[seckill] Redis 回补失败，需人工核对: stockKey={}", stockKey, e);
         }
@@ -299,6 +300,7 @@ public class SeckillService {
             return 0;
         }
         int sold = orderMapper.countByActivityAndSku(activityId, skuId);
-        return Math.max(0, product.getSeckillStock() - sold);
+        int inFlight = outboxMapper.countInFlightByActivityAndSku(activityId, skuId);
+        return Math.max(0, product.getSeckillStock() - sold - inFlight);
     }
 }

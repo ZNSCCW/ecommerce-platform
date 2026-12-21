@@ -36,8 +36,8 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        // 内部接口：必须由 InternalApiKeyFilter 用共享密钥认证成 ROLE_INTERNAL
-                        .requestMatchers("/internal/**", "/api/product/internal/**").hasRole(InternalApiKeyFilter.ROLE)
+                        // 内部接口：统一收敛在 /internal/**，必须由 InternalApiKeyFilter 用共享密钥认证成 ROLE_INTERNAL
+                        .requestMatchers("/internal/**").hasRole(InternalApiKeyFilter.ROLE)
                         // 浏览类 GET 公开
                         .requestMatchers(HttpMethod.GET, "/api/product/spu/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/product/category/**").permitAll()

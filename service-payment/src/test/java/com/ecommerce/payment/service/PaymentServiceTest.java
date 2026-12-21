@@ -2,6 +2,7 @@ package com.ecommerce.payment.service;
 
 import com.ecommerce.common.BusinessException;
 import com.ecommerce.common.Result;
+import com.ecommerce.common.ResultCode;
 import com.ecommerce.payment.config.PayConfig;
 import com.ecommerce.payment.dto.OrderPayInfoDTO;
 import com.ecommerce.payment.dto.PayRequest;
@@ -20,9 +21,11 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.annotation.Value;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -210,19 +213,19 @@ class PaymentServiceTest {
     }
 
     @Test
-    @DisplayName("验签成功：条件更新为已支付并通知订单服务")
+    @DisplayName("验签成功：条件更新为已支付并透传 payNo 通知订单服务")
     void handleNotifyShouldMarkPaidAndNotifyOrderOnValidSign() {
         Map<String, String> params = signedNotifyParams("P1", "T1", "100.00");
 
         when(payRecordMapper.findByTradeNo("T1")).thenReturn(null);
         when(payRecordMapper.findByPayNo("P1")).thenReturn(payRecord("P1", "O100", 0));
         when(payRecordMapper.markPaid("P1", "T1")).thenReturn(1);
-        when(orderFeignClient.payByOrderNo("O100")).thenReturn(Result.<Void>success());
+        when(orderFeignClient.payByOrderNo("O100", "P1")).thenReturn(Result.<Void>success());
 
         assertThat(paymentService.handleNotify(params)).isEqualTo("success");
 
         verify(payRecordMapper).markPaid("P1", "T1");
-        verify(orderFeignClient).payByOrderNo("O100");
+        verify(orderFeignClient).payByOrderNo("O100", "P1");
     }
 
     @Test
@@ -292,7 +295,7 @@ class PaymentServiceTest {
         assertThat(paymentService.handleNotify(params)).isEqualTo("failure");
 
         verify(payRecordMapper, never()).markPaid(anyString(), anyString());
-        verify(orderFeignClient, never()).payByOrderNo(anyString());
+        verify(orderFeignClient, never()).payByOrderNo(anyString(), anyString());
     }
 
     @Test
@@ -302,7 +305,7 @@ class PaymentServiceTest {
         when(payRecordMapper.findByTradeNo("T1")).thenReturn(null);
         when(payRecordMapper.findByPayNo("P1")).thenReturn(payRecord("P1", "O100", 0));
         when(payRecordMapper.markPaid("P1", "T1")).thenReturn(1);
-        when(orderFeignClient.payByOrderNo("O100")).thenReturn(Result.error(3002, "订单状态不允许支付"));
+        when(orderFeignClient.payByOrderNo("O100", "P1")).thenReturn(Result.error(3002, "订单状态不允许支付"));
         when(payRecordMapper.markRefunded("P1")).thenReturn(1);
 
         assertThat(paymentService.handleNotify(params)).isEqualTo("success");
@@ -310,6 +313,73 @@ class PaymentServiceTest {
         verify(payRecordMapper).markRefunded("P1");
         verify(orderFeignClient, never()).refundByOrderNo(anyString());
         verify(seckillFeignClient, never()).refundByOrderNo(anyString());
+    }
+
+    @Test
+    @DisplayName("秒杀单重复支付冲突(3003)：第二笔回调自动退款，彻底消除静默双扣")
+    void handleNotifyShouldRefundSecondPayRecordWhenSeckillOrderPaidByAnotherPayNo() {
+        Map<String, String> params = signedNotifyParams("P2", "T2", "100.00");
+        PayRecord secondPay = payRecord("P2", "S100", 0);
+        secondPay.setOrderSource(PaymentService.SOURCE_SECKILL);
+
+        when(payRecordMapper.findByTradeNo("T2")).thenReturn(null);
+        when(payRecordMapper.findByPayNo("P2")).thenReturn(secondPay);
+        when(payRecordMapper.markPaid("P2", "T2")).thenReturn(1);
+        when(seckillFeignClient.payByOrderNo("S100", "P2"))
+                .thenReturn(Result.error(ResultCode.ORDER_PAY_CONFLICT.getCode(), "秒杀订单已由其他支付单支付"));
+        when(payRecordMapper.markRefunded("P2")).thenReturn(1);
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("success");
+
+        verify(seckillFeignClient).payByOrderNo("S100", "P2");
+        verify(payRecordMapper).markRefunded("P2");
+        // 绝不能误退已成功的第一笔订单
+        verify(seckillFeignClient, never()).refundByOrderNo(anyString());
+        verify(rocketMQTemplate, never()).syncSend(anyString(), any(Object.class));
+    }
+
+    @Test
+    @DisplayName("下游通知网络异常：发送三段式 source:orderNo:payNo MQ 补偿消息")
+    void handleNotifyShouldSendThreeSegmentMqCompensationOnDownstreamException() {
+        Map<String, String> params = signedNotifyParams("P1", "T1", "100.00");
+        PayRecord record = payRecord("P1", "S100", 0);
+        record.setOrderSource(PaymentService.SOURCE_SECKILL);
+
+        when(payRecordMapper.findByTradeNo("T1")).thenReturn(null);
+        when(payRecordMapper.findByPayNo("P1")).thenReturn(record);
+        when(payRecordMapper.markPaid("P1", "T1")).thenReturn(1);
+        when(seckillFeignClient.payByOrderNo("S100", "P1"))
+                .thenThrow(new RuntimeException("seckill timeout"));
+
+        assertThat(paymentService.handleNotify(params)).isEqualTo("success");
+
+        verify(rocketMQTemplate).syncSend("payment-success-topic", "1:S100:P1");
+        verify(payRecordMapper, never()).markRefunded(anyString());
+    }
+
+    @Test
+    @DisplayName("秒杀订单未扣减真实库存(3002)：createPay 拒绝发起支付并透传业务码")
+    void createPayShouldPropagate3002WhenSeckillStockNotDeductedYet() {
+        PayRequest request = payRequest("S100", "50.00");
+        when(orderFeignClient.getByOrderNo("S100")).thenReturn(Result.error(3001, "订单不存在"));
+        when(seckillFeignClient.getByOrderNo("S100"))
+                .thenReturn(Result.error(ResultCode.ORDER_STATUS_ERROR.getCode(), "秒杀订单库存尚未扣减完成，暂不可支付"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> paymentService.createPay(request, USER_ID));
+
+        assertThat(ex.getCode()).isEqualTo(ResultCode.ORDER_STATUS_ERROR.getCode());
+        verify(payRecordMapper, never()).insert(any(PayRecord.class));
+    }
+
+    @Test
+    @DisplayName("PayConfig.mockSecret 支持环境变量 PAY_MOCK_SECRET 覆盖")
+    void payConfigMockSecretShouldDeclareEnvFallbackPlaceholder() throws NoSuchFieldException {
+        Field field = PayConfig.class.getDeclaredField("mockSecret");
+        Value valueAnnotation = field.getAnnotation(Value.class);
+        assertThat(valueAnnotation).isNotNull();
+        assertThat(valueAnnotation.value())
+                .isEqualTo("${pay.mock-secret:${PAY_MOCK_SECRET:dev-mock-secret-change-me}}");
     }
 
     // -------------------------------------------------------------------- helpers

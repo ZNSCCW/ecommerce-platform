@@ -22,10 +22,11 @@ public class InternalOrderController {
 
     private final OrderService orderService;
 
-    /** 支付回调成功后由支付服务调用 */
+    /** 支付回调成功后由支付服务调用（透传 payNo 区分同单幂等与重复支付冲突） */
     @PostMapping("/pay-by-order-no")
-    public Result<Void> payByOrderNo(@RequestParam("orderNo") String orderNo) {
-        orderService.payByOrderNo(orderNo);
+    public Result<Void> payByOrderNo(@RequestParam("orderNo") String orderNo,
+                                     @RequestParam(value = "payNo", required = false) String payNo) {
+        orderService.payByOrderNo(orderNo, payNo);
         return Result.success();
     }
 
